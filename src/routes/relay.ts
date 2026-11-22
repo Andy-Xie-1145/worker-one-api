@@ -19,7 +19,7 @@ import {
 import { recordRelayEvents, type RelayEvent } from '../lib/health';
 import { alertRouteGap } from '../lib/route-alert';
 import { getAdaptor } from '../relay';
-import { type AdaptorContext, type ChatRequest, type RelayMode, newStreamState } from '../relay/adaptor';
+import { type AdaptorContext, type ChatRequest, type RelayMode, type InboundRawBody, INBOUND_RAW, newStreamState } from '../relay/adaptor';
 import { readSSE, sseChunk, SSE_DONE, SSE_HEADERS, type SSEEvent } from '../relay/sse';
 import { estimateUsage } from '../relay/openai';
 import { DECISIONS_PATH, SYSTEMONE_PATH, decisionsPromptPayload, decisionsSupport, estimateDecisionsUsage } from '../relay/decisions';
@@ -278,8 +278,11 @@ async function handleRelay(
 
   let body: ChatRequest;
   let inbound: AnthropicRequest | null = null;
+  /** 客户端原始请求体：同方言直通要用它（chat 中枢承载不了 cache_control 这类字段）。 */
+  let rawInbound: any;
   try {
     const raw = await c.req.json();
+    rawInbound = raw;
     if (protocol === 'anthropic') {
       inbound = raw as AnthropicRequest;
       body = anthropicToChatRequest(inbound);
@@ -296,6 +299,8 @@ async function handleRelay(
   }
   if (via?.urlModel) body.model = via.urlModel;
   if (via?.forceStream) body.stream = true;
+  // 符号键：不参与序列化，也不会漏进发往上游的请求体。
+  (body as any)[INBOUND_RAW] = { dialect: protocol, body: rawInbound } satisfies InboundRawBody;
 
   const requestedModel = String(body.model ?? '');
   if (!requestedModel) return fail("Missing 'model' field", 'invalid_request_error', 400);
@@ -903,7 +908,13 @@ async function attemptUpstream(c: any, args: AttemptArgs): Promise<AttemptResult
 
   let built;
   try {
-    built = adaptor.buildRequest(body, ctx);
+    /*
+     * 同方言直通优先：入站方言与渠道方言一致时，直接把客户端原始请求体发出去，
+     * 只做 model 映射 / stream 归一 / 渠道 system 提示词注入。跨方言才走中枢翻译。
+     * 判别放在 adaptor 里（passthrough 返回 null 即不适用），这里不做协议特判。
+     */
+    const rawInbound = (body as any)[INBOUND_RAW] as InboundRawBody | undefined;
+    built = (mode === 'chat' && rawInbound ? adaptor.passthrough?.(rawInbound, body, ctx) : null) ?? adaptor.buildRequest(body, ctx);
   } catch (e: any) {
     const message = `invalid channel config: ${e?.message ?? e}`;
     return { kind: 'error', status: 500, body: errorBody(message), stage: 'build', errorText: `Channel ${channel.name} ${message}` };

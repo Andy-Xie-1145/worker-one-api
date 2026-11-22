@@ -26,6 +26,24 @@ export interface BuiltRequest {
 }
 
 /**
+ * 入站原始请求体（按客户端方言），用于**同方言直通**。
+ *
+ * 挂在 ChatRequest 上的符号键：JSON.stringify 与对象展开都会忽略符号，
+ * 所以它既不会漏进上游请求体，也不会被任何 `{...req}` 顺手拷走。
+ *
+ * 为什么需要它：中枢（chat 形状）表达不了方言特有的东西——Anthropic 的
+ * `cache_control` 缓存断点、Responses 的 `include`/`store`/`metadata` 等。
+ * 入站方言与渠道方言相同时，翻译一圈只会把这些丢掉（2026-11-23 实测：
+ * 带 cache_control 的请求经网关后完全不走缓存，直连上游则命中 1357 token）。
+ */
+export const INBOUND_RAW = Symbol('inbound_raw');
+
+export interface InboundRawBody {
+  dialect: 'openai' | 'anthropic' | 'responses' | 'gemini';
+  body: any;
+}
+
+/**
  * 'decisions' 是 OpenRouter 的 Decisions API（见 relay/decisions.ts）：请求体和
  * 响应都不是 chat 形状，只有选路/计费/重试和其它模式共用。
  */
@@ -65,6 +83,16 @@ export interface Adaptor {
    */
   supportsDecisions?: boolean;
   buildRequest(req: ChatRequest, ctx: AdaptorContext): BuiltRequest;
+  /**
+   * **同方言直通**：入站方言与本渠道方言一致时，直接用客户端的原始请求体出站，
+   * 只做 model 映射 / stream 归一 / 渠道 system 提示词注入。
+   *
+   * 返回 null = 这个 adaptor 不走直通（回落到 buildRequest 的中枢翻译）。
+   * 这条规则的目的是「不丢方言特有字段」，不是给某个协议开的特例：
+   * 方言一致就没有翻译的必要，翻译一圈只会丢 cache_control / include 这类
+   * 中枢表示不了的东西。
+   */
+  passthrough?(inbound: InboundRawBody, req: ChatRequest, ctx: AdaptorContext): BuiltRequest | null;
   /** Convert a non-streaming upstream response into OpenAI shape. */
   convertResponse(json: any, ctx: AdaptorContext): { body: any; usage: Usage };
   /**

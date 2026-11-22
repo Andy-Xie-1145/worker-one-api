@@ -1,4 +1,4 @@
-import { type Adaptor, type AdaptorContext, type ChatRequest, type StreamState, joinURL } from './adaptor';
+import { type Adaptor, type AdaptorContext, type BuiltRequest, type ChatRequest, type InboundRawBody, type StreamState, joinURL } from './adaptor';
 import type { Usage } from '../lib/billing';
 import { apiPrefix, normalizeUsage } from './openai';
 import { buildDecisionsRequest } from './decisions';
@@ -76,6 +76,36 @@ export const openaiResponsesAdaptor: Adaptor = {
     if (typeof effort === 'string' && effort) body.reasoning = { effort };
     // `stop` 与 `stream_options` 在 Responses 里没有对应物，丢弃而不是报错——
     // 绝大多数调用方只是把 Chat 形状的参数原样带来了，语义上没有也成立。
+
+    return { url: joinURL(base, `${apiPrefix(base, ctx)}responses`), headers, body: JSON.stringify(body) };
+  },
+
+  /**
+   * 同方言直通（Responses 入站 → openai-responses 渠道）：原样发客户端 body。
+   *
+   * 只替换 model、按我们判定的 stream 归一，并剔除网关承担不了的两个字段：
+   *   - `previous_response_id`：本网关无状态（入站翻译层已 400，这里防御性再删一次）
+   *   - `background`：异步响应会绕过中继的流式/结算路径
+   * 其余 `include` / `store` / `metadata` / `truncation` / `reasoning` 等一律原样保留——
+   * 它们在 chat 形状里没有位置，翻译一圈就丢（同 cache_control 的问题）。
+   */
+  passthrough(inbound: InboundRawBody, req: ChatRequest, ctx: AdaptorContext): BuiltRequest | null {
+    if (inbound.dialect !== 'responses') return null;
+    const base = ctx.channel.base_url || ctx.config.base_url || openaiResponsesAdaptor.defaultBaseURL;
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${ctx.channel.key}`,
+    };
+    if (ctx.config.organization) headers['OpenAI-Organization'] = ctx.config.organization;
+    if (ctx.config.extra_headers && typeof ctx.config.extra_headers === 'object') {
+      Object.assign(headers, ctx.config.extra_headers);
+    }
+
+    const body: Record<string, any> = { ...((inbound.body ?? {}) as Record<string, any>), model: ctx.upstreamModel };
+    delete body.previous_response_id;
+    delete body.background;
+    if (req.stream) body.stream = true;
+    else delete body.stream;
 
     return { url: joinURL(base, `${apiPrefix(base, ctx)}responses`), headers, body: JSON.stringify(body) };
   },

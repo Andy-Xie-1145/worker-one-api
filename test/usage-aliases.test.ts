@@ -108,11 +108,17 @@ test('finishAnthropicStream：message_delta 带官方缓存三字段（input=新
   assert.equal(delta.usage.input_tokens + delta.usage.cache_read_input_tokens + delta.usage.cache_creation_input_tokens, 100);
 });
 
-test('finishAnthropicStream：无缓存 → usage 只有 input/output（形状不变）', () => {
+test('finishAnthropicStream：无缓存 → 缓存三字段显式给 0（形状与官方一致）', () => {
   const out = finishAnthropicStream(makeState(), { prompt_tokens: 100, completion_tokens: 10 });
   const delta = out.split('\n').filter((l) => l.startsWith('data: ') && l.includes('message_delta'))
     .map((l) => JSON.parse(l.slice(6)))[0];
-  assert.deepEqual(delta.usage, { input_tokens: 100, output_tokens: 10 });
+  assert.deepEqual(delta.usage, {
+    input_tokens: 100,
+    output_tokens: 10,
+    cache_read_input_tokens: 0,
+    cache_creation_input_tokens: 0,
+    cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 0 },
+  });
 });
 
 test('openaiResponsesAdaptor.convertResponse：input_tokens_details 全明细保留', () => {

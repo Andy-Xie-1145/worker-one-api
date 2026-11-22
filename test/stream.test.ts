@@ -366,7 +366,14 @@ test('anthropic outbound: non-streaming response carries usage and stop_reason',
   assert.equal(msg.model, 'glm-4.7');
   assert.deepEqual(msg.content, [{ type: 'text', text: 'hi' }]);
   assert.equal(msg.stop_reason, 'max_tokens');
-  assert.deepEqual(msg.usage, { input_tokens: 7, output_tokens: 3 });
+  // 缓存三字段始终返回（没命中就是 0）——缺字段会让客户端分不清「没透传」和「没命中」。
+  assert.deepEqual(msg.usage, {
+    input_tokens: 7,
+    output_tokens: 3,
+    cache_read_input_tokens: 0,
+    cache_creation_input_tokens: 0,
+    cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 0 },
+  });
 });
 
 test('anthropic outbound: empty content still yields a valid block', () => {
@@ -439,7 +446,13 @@ test('anthropic outbound: reasoning becomes a thinking block before the text blo
   assert.equal(thinking, '让我想想……');
   assert.equal(events.filter((e) => e.event === 'content_block_stop').length, 2);
   // Input tokens are only known at the end for OpenAI-shaped upstreams.
-  assert.deepEqual(events.find((e) => e.event === 'message_delta')!.data.usage, { input_tokens: 11, output_tokens: 4 });
+  assert.deepEqual(events.find((e) => e.event === 'message_delta')!.data.usage, {
+    input_tokens: 11,
+    output_tokens: 4,
+    cache_read_input_tokens: 0,
+    cache_creation_input_tokens: 0,
+    cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 0 },
+  });
 });
 
 test('anthropic outbound: two distinct tool calls get separate blocks', () => {

@@ -1,4 +1,4 @@
-import { type Adaptor, type AdaptorContext, type ChatRequest, type StreamState, joinURL } from './adaptor';
+import { type Adaptor, type AdaptorContext, type BuiltRequest, type ChatRequest, type InboundRawBody, type StreamState, joinURL } from './adaptor';
 import type { Usage } from '../lib/billing';
 
 const DEFAULT_VERSION = '2023-06-01';
@@ -61,6 +61,45 @@ export const anthropicAdaptor: Adaptor = {
       else if (typeof req.tool_choice === 'object' && req.tool_choice?.function?.name) {
         body.tool_choice = { type: 'tool', name: req.tool_choice.function.name };
       }
+    }
+
+    return {
+      url: joinURL(base, 'v1/messages'),
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': ctx.channel.key,
+        'anthropic-version': ctx.config.api_version || DEFAULT_VERSION,
+      },
+      body: JSON.stringify(body),
+    };
+  },
+
+  /**
+   * 同方言直通（Anthropic 入站 → anthropic 渠道）：直接把客户端原始 body 发给上游。
+   *
+   * 这是**缓存能不能生效**的关键：`cache_control` 断点在中枢（chat 形状）里没有位置，
+   * 翻译一圈就丢，上游于是从不缓存（2026-11-23 实测：直连上游第 2 次调用命中
+   * 1357 token，经网关则是 0）。直通还顺带保住 thinking 预算、beta 字段、
+   * 工具定义里的额外键——这些同样没有 chat 等价物。
+   */
+  passthrough(inbound: InboundRawBody, req: ChatRequest, ctx: AdaptorContext): BuiltRequest | null {
+    if (inbound.dialect !== 'anthropic') return null;
+    const base = ctx.channel.base_url || anthropicAdaptor.defaultBaseURL;
+    const raw = (inbound.body ?? {}) as Record<string, any>;
+    const body: Record<string, any> = { ...raw, model: ctx.upstreamModel };
+
+    // stream 以我们判定的为准（渠道可能强制流式），max_tokens 是 Anthropic 必填项。
+    body.stream = !!req.stream;
+    if (body.max_tokens === undefined || body.max_tokens === null) {
+      body.max_tokens = req.max_tokens ?? req.max_completion_tokens ?? DEFAULT_MAX_TOKENS;
+    }
+    // 渠道级 system 提示词照旧注入（直通不等于绕过渠道配置）。
+    const injected = ctx.channel.system_prompt;
+    if (injected) {
+      const existing = body.system;
+      if (typeof existing === 'string') body.system = `${injected}\n\n${existing}`;
+      else if (Array.isArray(existing)) body.system = [{ type: 'text', text: injected }, ...existing];
+      else body.system = injected;
     }
 
     return {

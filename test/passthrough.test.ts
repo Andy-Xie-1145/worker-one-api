@@ -212,6 +212,38 @@ test('跨方言（Anthropic 入站 → openai 渠道）：不直通，上游收�
   } finally { mock.restore(); }
 });
 
+test('跨方言（chat 入站 → anthropic 渠道）：网关自动打 5 分钟档缓存断点', async () => {
+  const { env } = setup();
+  const mock = mockUpstream(anthropicReply);
+  try {
+    const res = await call(env, '/v1/chat/completions', {
+      model: 'claude-haiku-5-5', max_tokens: 32,
+      messages: [{ role: 'system', content: 'long system' }, { role: 'user', content: 'hi' }],
+      tools: [{ type: 'function', function: { name: 'f', parameters: { type: 'object', properties: {} } } }],
+    });
+    assert.equal(res.status, 200, '请求应成功');
+    const body = mock.sent[0].body;
+    assert.equal(body.tools[body.tools.length - 1].cache_control?.type, 'ephemeral', '工具尾部要有断点');
+    assert.equal(body.system[body.system.length - 1].cache_control?.type, 'ephemeral', 'system 尾部要有断点');
+    const lastMsg = body.messages[body.messages.length - 1];
+    assert.equal(lastMsg.content[lastMsg.content.length - 1].cache_control?.type, 'ephemeral', '最后一条消息要有断点');
+  } finally { mock.restore(); }
+});
+
+test('跨方言自动打点可被渠道 config.no_auto_cache 关闭', async () => {
+  const { db, env } = setup();
+  db.exec(`UPDATE channels SET config = '{"no_auto_cache":true}' WHERE id = 6`);
+  const mock = mockUpstream(anthropicReply);
+  try {
+    const res = await call(env, '/v1/chat/completions', {
+      model: 'claude-haiku-5-5', max_tokens: 32,
+      messages: [{ role: 'system', content: 'long system' }, { role: 'user', content: 'hi' }],
+    });
+    assert.equal(res.status, 200);
+    assert.equal(JSON.stringify(mock.sent[0].body).includes('cache_control'), false, '关掉后不得打点');
+  } finally { mock.restore(); }
+});
+
 /* ---------------------------------------------------------------- runner */
 (async () => {
   let failed = 0;

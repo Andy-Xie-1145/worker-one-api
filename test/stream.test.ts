@@ -114,7 +114,10 @@ test('anthropic: system messages are hoisted out of the message list', () => {
     ctx('claude-sonnet-4'),
   );
   const body = JSON.parse(built.body);
-  assert.equal(body.system, 'be brief');
+  // system 会被提成块数组（以便挂 5 分钟档缓存断点，见 autoMarkCache）；文本不变。
+  const systemText = typeof body.system === 'string' ? body.system : body.system.map((b: any) => b.text).join('\n');
+  assert.equal(systemText, 'be brief');
+  assert.equal(body.system.at(-1).cache_control.type, 'ephemeral', '跨方言翻译路径应自动打缓存断点');
   assert.equal(body.messages.length, 1);
   assert.equal(body.messages[0].role, 'user');
   assert.ok(body.max_tokens > 0, 'Anthropic requires max_tokens');

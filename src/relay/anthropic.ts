@@ -32,6 +32,63 @@ function anthropicUsage(u: any): Usage {
   return usage;
 }
 
+/** Anthropic 只允许把 cache_control 挂在这几种内容块上。 */
+const CACHEABLE_BLOCKS = new Set(['text', 'tool_result', 'image', 'document']);
+
+/**
+ * 给跨方言（chat / Responses 入站）的请求自动打 **5 分钟档（ephemeral）** 缓存断点。
+ *
+ * Anthropic 的缓存是显式断点式的：不打点就永远不缓存。而 chat / Responses 方言里
+ * 没有这个概念（OpenAI 是上游自动缓存），所以由网关代打。断点按前缀由短到长排：
+ *   1. 工具定义尾部（schema 最稳定，命中它等于命中整个前缀）
+ *   2. system 尾部
+ *   3. 最后一条消息里最后一个可缓存块（对话越长越值钱）
+ * 官方上限 4 个断点，这里最多用 3 个。渠道 config.no_auto_cache=true 关闭。
+ */
+function autoMarkCache(body: Record<string, any>): void {
+  const marker = { type: 'ephemeral' };
+  let used = 0;
+  const room = () => used < 4;
+
+  if (Array.isArray(body.tools) && body.tools.length && room()) {
+    const last = body.tools[body.tools.length - 1];
+    if (last && !last.cache_control) {
+      last.cache_control = marker;
+      used++;
+    }
+  }
+
+  if (body.system && room()) {
+    if (typeof body.system === 'string') {
+      body.system = [{ type: 'text', text: body.system, cache_control: marker }];
+      used++;
+    } else if (Array.isArray(body.system) && body.system.length) {
+      const last = body.system[body.system.length - 1];
+      if (last && !last.cache_control) {
+        last.cache_control = marker;
+        used++;
+      }
+    }
+  }
+
+  if (room() && Array.isArray(body.messages) && body.messages.length) {
+    const msg = body.messages[body.messages.length - 1];
+    if (typeof msg?.content === 'string') {
+      msg.content = [{ type: 'text', text: msg.content, cache_control: marker }];
+      used++;
+    } else if (Array.isArray(msg?.content)) {
+      for (let i = msg.content.length - 1; i >= 0; i--) {
+        const block = msg.content[i];
+        if (block && CACHEABLE_BLOCKS.has(block.type) && !block.cache_control) {
+          block.cache_control = marker;
+          used++;
+          break;
+        }
+      }
+    }
+  }
+}
+
 /** Native Anthropic Messages API <-> OpenAI chat-completions. */
 export const anthropicAdaptor: Adaptor = {
   name: 'anthropic',
@@ -62,6 +119,20 @@ export const anthropicAdaptor: Adaptor = {
         body.tool_choice = { type: 'tool', name: req.tool_choice.function.name };
       }
     }
+
+    /*
+     * 跨方言（chat / Responses 入站）时由网关自动打缓存断点。
+     *
+     * Anthropic 的缓存必须显式打点，而 chat 形状里没有这个概念——不替客户端打，
+     * 这类请求就永远不缓存（模型不变、上下文 35 万 token 的 agent 循环里，
+     * 这是最大的一笔浪费）。默认打 5 分钟档（ephemeral），官方上限 4 个断点，
+     * 这里最多用 3 个：工具尾部 → system 尾部 → 最后一条消息尾部（前缀由短到长，
+     * 后一个断点复用前一个的前缀）。渠道 config.no_auto_cache=true 可关掉。
+     *
+     * 只在**这条**翻译路径上打：入站本来就是 Messages 的请求走 passthrough，
+     * 客户端的 cache_control 原样透传，网关不替它改断点。
+     */
+    if (!ctx.config.no_auto_cache) autoMarkCache(body);
 
     return {
       url: joinURL(base, 'v1/messages'),

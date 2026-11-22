@@ -123,17 +123,21 @@ export function chatResponseToAnthropic(json: any, model: string): any {
  * 总输入 = input_tokens + cache_read_input_tokens + cache_creation_input_tokens，
  * 三个桶互斥。内部 Usage 的 prompt_tokens 是 OpenAI 式「含缓存」的值，所以这里
  * 必须换算成新鲜部分填 input_tokens，缓存计数拆到官方三字段；求和的客户端才不会
- * 重复计数。全零时不加键，保持无缓存请求的响应形状不变。
+ * 重复计数。
+ *
+ * 缓存三字段**始终返回**（没命中就是 0）：官方响应就是这么给的，而省略会让客户端
+ * 分不清「网关没透传」还是「这次真的没命中缓存」——排查缓存为什么没生效时，
+ * 缺字段和 0 是两种完全不同的结论（2026-11-23 实测：haiku 带 cache_control 两次
+ * 调用都只回 input_tokens/output_tokens，看不出是上游不支持还是标记被丢）。
  */
 function anthropicClientUsage(u: any): Record<string, unknown> {
   const cached = Number(u?.cached_tokens ?? 0) || 0;
   const cw5 = Number(u?.cache_write_5m_tokens ?? 0) || 0;
   const cw1 = Number(u?.cache_write_1h_tokens ?? 0) || 0;
   const fresh = Math.max(0, Number(u?.prompt_tokens ?? 0) || 0) - cached - cw5 - cw1;
-  const base = { input_tokens: fresh, output_tokens: Number(u?.completion_tokens ?? 0) || 0 };
-  if (cached === 0 && cw5 === 0 && cw1 === 0) return base;
   return {
-    ...base,
+    input_tokens: fresh,
+    output_tokens: Number(u?.completion_tokens ?? 0) || 0,
     cache_read_input_tokens: cached,
     cache_creation_input_tokens: cw5 + cw1,
     cache_creation: { ephemeral_5m_input_tokens: cw5, ephemeral_1h_input_tokens: cw1 },

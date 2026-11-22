@@ -24,12 +24,32 @@ function anthropicUsage(u: any): Usage {
   const usage: Usage = {
     prompt_tokens: input + cacheRead + cw5 + cw1,
     completion_tokens: Number(u?.output_tokens ?? 0) || 0,
-    ...(cacheRead > 0 ? { cached_tokens: cacheRead } : {}),
-    ...(cw5 > 0 ? { cache_write_5m_tokens: cw5 } : {}),
-    ...(cw1 > 0 ? { cache_write_1h_tokens: cw1 } : {}),
+    cached_tokens: cacheRead,
+    cache_write_5m_tokens: cw5,
+    cache_write_1h_tokens: cw1,
   };
   usage.total_tokens = usage.prompt_tokens + usage.completion_tokens;
   return usage;
+}
+
+/**
+ * 客户端面（chat 形状）的 usage：缓存字段**显式给 0**，并补齐 OpenAI 标准的
+ * `prompt_tokens_details`。省略零值会让调用方分不清「这次没命中缓存」和
+ * 「网关没把 usage 透传下来」，也过不了「必须返回零值字段」的验收口径。
+ */
+function chatUsage(u: Usage): Record<string, unknown> {
+  const cached = Number(u.cached_tokens ?? 0) || 0;
+  const cw5 = Number(u.cache_write_5m_tokens ?? 0) || 0;
+  const cw1 = Number(u.cache_write_1h_tokens ?? 0) || 0;
+  const cacheWrite = Number(u.cache_write_tokens ?? 0) || cw5 + cw1;
+  return {
+    ...u,
+    cached_tokens: cached,
+    cache_write_5m_tokens: cw5,
+    cache_write_1h_tokens: cw1,
+    cache_write_tokens: cacheWrite,
+    prompt_tokens_details: { cached_tokens: cached, cache_write_tokens: cacheWrite },
+  };
 }
 
 /** Anthropic 只允许把 cache_control 挂在这几种内容块上。 */
@@ -188,11 +208,8 @@ export const anthropicAdaptor: Adaptor = {
     const usage = anthropicUsage(json?.usage);
 
     // OpenAI 形状的客户端读 prompt_tokens_details.cached_tokens（嵌套），不是顶层
-    // cached_tokens——写一份标准嵌套（顶层字段保留，兼容老客户端）。
-    const bodyUsage: Record<string, unknown> = {
-      ...usage,
-      ...(usage.cached_tokens ? { prompt_tokens_details: { cached_tokens: usage.cached_tokens } } : {}),
-    };
+    // cached_tokens；缓存字段一律显式给 0（见 chatUsage 的注释）。
+    const bodyUsage = chatUsage(usage);
 
     let text = '';
     const toolCalls: any[] = [];
@@ -285,12 +302,13 @@ export const anthropicAdaptor: Adaptor = {
         return { chunks: [] };
       }
       case 'message_delta': {
+        // 缓存字段显式给 0：流式收尾时客户端要能区分「没命中」与「没透传」。
         const usage: Usage = {
           prompt_tokens: state.promptTokens,
           completion_tokens: json.usage?.output_tokens ?? 0,
-          ...(state.cacheReadTokens ? { cached_tokens: state.cacheReadTokens } : {}),
-          ...(state.cacheWrite5mTokens ? { cache_write_5m_tokens: state.cacheWrite5mTokens } : {}),
-          ...(state.cacheWrite1hTokens ? { cache_write_1h_tokens: state.cacheWrite1hTokens } : {}),
+          cached_tokens: state.cacheReadTokens ?? 0,
+          cache_write_5m_tokens: state.cacheWrite5mTokens ?? 0,
+          cache_write_1h_tokens: state.cacheWrite1hTokens ?? 0,
         };
         usage.total_tokens = usage.prompt_tokens + usage.completion_tokens;
         return {

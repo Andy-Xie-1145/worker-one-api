@@ -79,8 +79,9 @@ test('anthropicAdaptor.convertResponse：cache_creation TTL 分桶（5m/1h）+ O
   assert.equal(r.usage.cached_tokens, 20);
   assert.equal(r.usage.cache_write_5m_tokens, 4);
   assert.equal(r.usage.cache_write_1h_tokens, 6);
-  // OpenAI 形状客户端读嵌套 details；顶层 cached_tokens 保留兼容
-  assert.deepEqual(r.body.usage.prompt_tokens_details, { cached_tokens: 20 });
+  // OpenAI 形状客户端读嵌套 details；顶层 cached_tokens 保留兼容。
+  // 零值字段一律显式（cache_write_tokens = 5m + 1h）。
+  assert.deepEqual(r.body.usage.prompt_tokens_details, { cached_tokens: 20, cache_write_tokens: 10 });
   assert.equal((r.body.usage as any).cached_tokens, 20);
 });
 

@@ -89,7 +89,15 @@ test('anthropic: converts message events and carries usage across the stream', a
   const { text, usage, chunks } = await run(anthropicAdaptor, raw, 'claude-sonnet-4');
   assert.equal(text, 'Hi there');
   // input_tokens arrives in message_start, output_tokens only in message_delta.
-  assert.deepEqual(usage, { prompt_tokens: 25, completion_tokens: 7, total_tokens: 32 });
+  // 缓存三字段显式给 0（区分「没命中」与「没透传」）。
+  assert.deepEqual(usage, {
+    prompt_tokens: 25,
+    completion_tokens: 7,
+    total_tokens: 32,
+    cached_tokens: 0,
+    cache_write_5m_tokens: 0,
+    cache_write_1h_tokens: 0,
+  });
   assert.equal(chunks.at(-1).choices[0].finish_reason, 'stop');
   assert.equal(chunks[0].object, 'chat.completion.chunk');
 });

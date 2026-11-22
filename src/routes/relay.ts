@@ -1110,6 +1110,35 @@ function streamResponse(c: any, upstream: Response, adaptor: ReturnType<typeof g
         graceTimer = setTimeout(() => fireGrace?.(), GRACE_MS);
       };
       const finalizeTail = (): void => {
+        /*
+         * 客户端要求 usage（stream_options.include_usage）但上游方言不产 usage-only
+         * chunk 时，由网关补一个（choices: []、带 usage）。
+         *
+         * 这是 chat 入站 + anthropic 渠道的固定缺口：Anthropic 把 usage 放在
+         * message_delta 里，我们的翻译只把它交给计费，客户端一个字节都收不到
+         * （2026-11-23 实测）。OpenAI 上游自己会发，所以只在没发过时补。
+         * 缓存字段显式给 0，与官方 usage 形状一致。
+         */
+        if (!anthropic && !responsesEnc && !geminiEnc && wantsUsage && usage && !sawUsageChunk) {
+          const cw5 = usage.cache_write_5m_tokens ?? 0;
+          const cw1 = usage.cache_write_1h_tokens ?? 0;
+          const usageChunk = {
+            id: lastChunk?.id ?? `chatcmpl-${requestId}`,
+            object: 'chat.completion.chunk',
+            created: Number(lastChunk?.created ?? Math.floor(Date.now() / 1000)),
+            model: requestedModel,
+            choices: [],
+            usage: {
+              ...usage,
+              cached_tokens: usage.cached_tokens ?? 0,
+              cache_write_5m_tokens: cw5,
+              cache_write_1h_tokens: cw1,
+              prompt_tokens_details: { cached_tokens: usage.cached_tokens ?? 0, cache_write_tokens: usage.cache_write_tokens ?? cw5 + cw1 },
+            },
+          };
+          controller.enqueue(encoder.encode(sseChunk(usageChunk)));
+          sawUsageChunk = true;
+        }
         const tail = anthropic
           ? finishAnthropicStream(anthropic, usage)
           : responsesEnc
@@ -1135,6 +1164,10 @@ function streamResponse(c: any, upstream: Response, adaptor: ReturnType<typeof g
       let sawToolCall = false;
       let sawAnyDelta = false;
       let lastChunk: any = null;
+      /** 客户端是否要 usage 尾块（OpenAI 的 stream_options.include_usage）。 */
+      const wantsUsage = !!(body as any).stream_options?.include_usage;
+      /** 已经给客户端发过 usage-only chunk（choices 为空 + usage）了吗。 */
+      let sawUsageChunk = false;
       const emitSyntheticFinish = (): void => {
         if (sawFinishReason || !sawAnyDelta) return;
         const maxTok = Number((body as any).max_tokens ?? (body as any).max_completion_tokens ?? 0);
@@ -1175,6 +1208,7 @@ function streamResponse(c: any, upstream: Response, adaptor: ReturnType<typeof g
           for (const chunk of out.chunks) {
             if (chunk && typeof chunk === 'object') {
               lastChunk = chunk;
+              if (chunk.usage && Array.isArray(chunk.choices) && chunk.choices.length === 0) sawUsageChunk = true;
               const ch = Array.isArray(chunk.choices) ? chunk.choices[0] : undefined;
               if (ch) {
                 if (ch.finish_reason) sawFinishReason = true;

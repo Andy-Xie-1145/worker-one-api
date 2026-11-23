@@ -147,7 +147,11 @@ export async function listCooling(env: Env): Promise<Map<number, CoolingInfo>> {
 
 // ---------------------------------------------------------------- 状态判定
 
-export type HealthState = 'ok' | 'degraded' | 'down' | 'unknown';
+/**
+ * `disabled` = 管理员**手动**停用。它不是故障，是运维决定，也不参与整体打分
+ * （见 overallState）；系统因连续失败自动禁用的渠道不算这一档，仍判 `down`。
+ */
+export type HealthState = 'ok' | 'degraded' | 'down' | 'unknown' | 'disabled';
 
 /** 样本少于这个数就不下结论。3 次里错 1 次不是故障，是巧合。 */
 export const MIN_SAMPLES = 5;
@@ -159,7 +163,15 @@ export interface StateInput {
   p50Ms?: number;
   /** 成功但耗时逼近超时的比例。全成功却全都慢到用户等不及，也是降级。 */
   nearTimeoutRate?: number;
-  disabled?: boolean;
+  /**
+   * 渠道为什么不在服务——**必须说清是谁关的**：
+   *   - `'manual'`：管理员主动停用。不是故障，判 `disabled`，不参与整体打分。
+   *   - `'auto'`：系统因连续失败自动禁用。那本身就是故障的后果，判 `down`。
+   *
+   * 以前这里是一个布尔值，两种混在一起都判成 `down`：出问题的渠道被手动停掉
+   * 之后，健康页反而一直挂着「故障」（2026-11-24 报障）。
+   */
+  disabled?: 'manual' | 'auto';
   cooling?: boolean;
   slowMs?: number;
 }
@@ -174,6 +186,7 @@ export interface StateInput {
  *   45s 就 abort，用户体感是"不能用"——所以必须显示出来，但它毕竟不是故障。
  */
 export function deriveState(input: StateInput): HealthState {
+  if (input.disabled === 'manual') return 'disabled';
   if (input.disabled) return 'down';
 
   const samples = input.successes + input.failures;
@@ -187,6 +200,25 @@ export function deriveState(input: StateInput): HealthState {
     if (slow || (input.nearTimeoutRate ?? 0) > 0.2 || input.cooling) state = 'degraded';
   }
   return state;
+}
+
+/**
+ * 一组渠道状态 → 健康页顶上的「整体」。
+ *
+ * 取在服务的渠道里最差的那个。**手动停用的不参与**：那是运维决定，不是故障——
+ * 出问题的渠道被停掉之后页面就该恢复正常，而不是继续挂着「故障」。
+ * 在服务的渠道一个不剩时整体记 `disabled`（而不是「样本不足」）；没有渠道才
+ * 是 `unknown`。
+ *
+ * 放在服务端算而不是页面里：这条规则就是「全局打分」本身，得能被测试钉住。
+ */
+export function overallState(states: HealthState[]): HealthState {
+  const serving = states.filter((s) => s !== 'disabled');
+  if (!serving.length) return states.length ? 'disabled' : 'unknown';
+  for (const s of ['down', 'degraded', 'ok'] as const) {
+    if (serving.includes(s)) return s;
+  }
+  return 'unknown';
 }
 
 // ---------------------------------------------------------------- 引擎归类

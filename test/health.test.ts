@@ -8,7 +8,7 @@
  * Run: npm run test:health
  */
 import assert from 'node:assert/strict';
-import { sanitize, recordRelayEvents, pruneRelayEvents, deriveState, percentiles, engineOf, type RelayEvent } from '../src/lib/health';
+import { sanitize, recordRelayEvents, pruneRelayEvents, deriveState, overallState, percentiles, engineOf, type RelayEvent } from '../src/lib/health';
 
 const tests: Array<[string, () => Promise<void> | void]> = [];
 const test = (name: string, fn: () => Promise<void> | void) => tests.push([name, fn]);
@@ -152,11 +152,31 @@ test('近超时率超过 20% 也算降级', () => {
   assert.equal(deriveState({ successes: 100, failures: 0, nearTimeoutRate: 0.05 }), 'ok');
 });
 
-test('禁用直接是故障，冷却中是降级', () => {
-  assert.equal(deriveState({ successes: 999, failures: 0, disabled: true }), 'down');
+test('自动禁用是故障，手动停用不是；冷却中是降级', () => {
+  assert.equal(deriveState({ successes: 999, failures: 0, disabled: 'auto' }), 'down', '系统因连续失败自动禁用 = 故障的后果');
+  assert.equal(deriveState({ successes: 999, failures: 0, disabled: 'manual' }), 'disabled', '管理员主动停用不是故障');
+  assert.equal(deriveState({ successes: 1, failures: 9, disabled: 'manual' }), 'disabled', '停用前的历史失败不再给它挂红灯');
+  assert.equal(deriveState({ successes: 1, failures: 0, disabled: 'manual', cooling: true }), 'disabled', '冷却痕迹不改变「已停用」');
   assert.equal(deriveState({ successes: 100, failures: 0, cooling: true }), 'degraded');
   // 样本不足但正在冷却：冷却是确定的事实，不受样本量影响
   assert.equal(deriveState({ successes: 1, failures: 0, cooling: true }), 'degraded');
+});
+
+test('整体状态：手动停用的渠道不参与打分', () => {
+  // 报障现场：一个渠道出问题被手动停掉，其余正常——整体必须是「正常」
+  assert.equal(overallState(['ok', 'disabled']), 'ok', '停掉故障渠道之后页面就该恢复');
+  assert.equal(overallState(['disabled', 'ok', 'disabled']), 'ok');
+  // 系统自动禁用的渠道仍然是故障，要拉低整体
+  assert.equal(overallState(['ok', 'down']), 'down');
+  assert.equal(overallState(['ok', 'degraded']), 'degraded');
+  // 全部手动停用：整体是「已停用」，不是「样本不足」
+  assert.equal(overallState(['disabled', 'disabled']), 'disabled');
+  assert.equal(overallState(['disabled']), 'disabled');
+  // 没有任何渠道 / 只有样本不足的
+  assert.equal(overallState([]), 'unknown');
+  assert.equal(overallState(['unknown', 'disabled']), 'unknown');
+  // 停用 + 样本不足的在服渠道：不是「已停用」，仍有渠道在服务
+  assert.equal(overallState(['disabled', 'unknown']), 'unknown');
 });
 
 test('分位数取值', () => {

@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import {
   type Env, type Vars, type TokenRow, type ChannelRow,
-  ChannelStatusEnabled, TokenStatusEnabled, LogTypeManage,
+  ChannelStatusEnabled, ChannelStatusManuallyDisabled, ChannelStatusAutoDisabled, TokenStatusEnabled, LogTypeManage,
 } from '../types';
 import { randomKey } from '../lib/crypto';
 import { publicToken, revealTokenKey } from '../lib/token-key';
@@ -14,7 +14,7 @@ import { loadModelBilling, ACTUAL_MODEL } from '../lib/model-billing';
 import { reconcile, applyCredit } from '../lib/ledger';
 import { getHeartbeat, runWatchdog } from '../lib/watchdog';
 import { listInflight } from '../lib/inflight';
-import { listCooling, deriveState, percentiles, engineOf } from '../lib/health';
+import { listCooling, deriveState, overallState, percentiles, engineOf } from '../lib/health';
 import { ADAPTORS, OPENAI_COMPATIBLE_PRESETS } from '../relay';
 import { PRICE_TABLE, DEFAULT_PRICE, ALIAS_PREFIXES, QUOTA_PER_USD, quotaToUSD, validatePriceSpec, type Price, type PriceSpec } from '../lib/pricing';
 import { runCli } from '../lib/cli';
@@ -714,7 +714,11 @@ api.get('/health/channels', requireAdmin, async (c) => {
         successes: good,
         failures: finals,
         p50Ms: p50,
-        disabled: ch.status !== ChannelStatusEnabled,
+        // 说清是谁关的：手动停用不是故障，系统自动禁用才是。
+        disabled:
+          ch.status === ChannelStatusManuallyDisabled ? 'manual'
+          : ch.status === ChannelStatusAutoDisabled ? 'auto'
+          : undefined,
         cooling: cool?.cooling,
         slowMs: SLOW_MS,
       }),
@@ -725,7 +729,8 @@ api.get('/health/channels', requireAdmin, async (c) => {
     };
   });
 
-  return c.json(ok({ window_sec: windowSec, channels: data }));
+  // 整体状态由服务端给（页面不再自己取最差值）：手动停用的渠道不参与打分。
+  return c.json(ok({ window_sec: windowSec, overall: overallState(data.map((d) => d.state)), channels: data }));
 });
 
 api.get('/health/models', requireAdmin, async (c) => {

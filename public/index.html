@@ -107,7 +107,7 @@ const QUOTA_PER_USD = 500000;
  * 所以页面每隔几分钟、以及每次切回标签页/获得焦点时，都跟 /api/status 对一次构建号：
  * 不一致先自动重载一次，重载后还不一致就挂横幅让人硬刷新，绝不带着旧逻辑继续跑。
  */
-const SPA_BUILD = '2026-11-16.1';
+const SPA_BUILD = '2026-11-24.1';
 const usd = (q) => '$' + (Number(q || 0) / QUOTA_PER_USD).toFixed(4);
 const num = (s) => { const n = Number(s); return Number.isFinite(n) ? n : 0; };
 const ts = (t) => (!t || t < 0) ? '—' : new Date(t * 1000).toLocaleString('zh-CN', { hour12: false });
@@ -1395,6 +1395,8 @@ const HEALTH_STATE = {
   degraded: ['降级', 'warn'],
   down: ['故障', 'err'],
   unknown: ['样本不足', ''],
+  // 手动停用：运维决定，不是故障，也不参与整体打分（打分在服务端，见 lib/health.ts）
+  disabled: ['已停用', ''],
 };
 const ms = (v) => (v ? (v >= 1000 ? (v / 1000).toFixed(1) + 's' : v + 'ms') : '—');
 const pct = (v) => (v === null || v === undefined ? '—' : (v * 100).toFixed(1) + '%');
@@ -1414,7 +1416,8 @@ async function loadHealth(view) {
   ]);
   const bun = billing?.totals?.unconfigured || 0;
 
-  const worst = ['down', 'degraded', 'ok', 'unknown'].find((s) => ch.channels.some((x) => x.state === s)) || 'unknown';
+  // 整体状态由服务端算（手动停用的渠道不参与打分）；旧服务端没给时退回「样本不足」。
+  const worst = ch.overall || 'unknown';
   const gaps = md.missing || [];
 
   view.replaceChildren($(`<div>

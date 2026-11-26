@@ -14,7 +14,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { reclaimAbandonedReservations } from '../src/lib/watchdog';
+import { reclaimAbandonedReservations, runWatchdog } from '../src/lib/watchdog';
 import api, { resetPublicStatusCache } from '../src/routes/api';
 
 const tests: Array<[string, () => Promise<void> | void]> = [];
@@ -42,9 +42,12 @@ function freshDB(): DatabaseSync {
 /** 最小 D1 适配层：prepare/bind/first/all/run/batch，batch 是一个事务。记下每条 SQL。 */
 function asD1(db: DatabaseSync) {
   const seen: string[] = [];
+  /** 带 bind 参数的调用（只记有参数的）：供测试用同一份参数重放某条 SQL。 */
+  const calls: Array<{ sql: string; args: unknown[] }> = [];
   const norm = (v: unknown) => (typeof v === 'boolean' ? Number(v) : v === undefined ? null : v);
   const stmt = (sql: string, binds: unknown[] = []) => {
     seen.push(sql);
+    if (binds.length) calls.push({ sql, args: binds.map(norm) });
     const exec = () => db.prepare(sql).all(...(binds.map(norm) as any[]));
     return {
       bind: (...b: unknown[]) => stmt(sql, b),
@@ -59,6 +62,7 @@ function asD1(db: DatabaseSync) {
   };
   return {
     seen,
+    calls,
     prepare: (sql: string) => stmt(sql),
     batch: async (stmts: any[]) => {
       db.exec('BEGIN');
@@ -181,6 +185,89 @@ test('悬空预扣：退一次，第二轮不再退；已结算的不动', async
   assert.equal(q.quota, 1300);
   const fin = db.prepare("SELECT COUNT(*) AS n FROM credits WHERE ref = 'fin:42:aaa'").get() as { n: number };
   assert.equal(fin.n, 1);
+});
+
+// ------------------------------------------------------------------ 回收器的读取量
+//
+// 2026-11-26 的真实事故：上面「不许 SCAN」的断言一直是绿的，可回收器每轮在读 15,531 行。
+// 它走的是索引范围扫描——不 SCAN，但范围是「历史上全部预扣」。账本只增不删，
+// 所以每 5 分钟一轮 = 每天 440 万行，占整个账号 D1 读取量的近九成。
+// 「用了索引」不等于「读得少」，这里直接数它实际看过多少行。
+
+/**
+ * 生产账本的形状：几千笔很久以前、都已结算的预扣（每笔一行 pre: 加一行 fin:）。
+ * 正常运转的网关里账本就是长这样，而且只会更长。
+ */
+function seedHistory(db: DatabaseSync, pairs: number, at: number, prefix: string): void {
+  const pre = db.prepare("INSERT INTO credits (user_id, delta, reason, ref, balance_after, created_at) VALUES (1, -1, 'consume', ?, 0, ?)");
+  const fin = db.prepare("INSERT INTO credits (user_id, delta, reason, ref, balance_after, created_at) VALUES (1, 1, 'consume', ?, 0, ?)");
+  db.exec('BEGIN');
+  for (let i = 0; i < pairs; i++) {
+    pre.run(`pre:42:${prefix}${i}`, at);
+    fin.run(`fin:42:${prefix}${i}`, at);
+  }
+  db.exec('COMMIT');
+}
+
+/** 用回收器刚发出的那份 SQL（同一份参数）重放一遍，数它实际检查了多少行。 */
+function rowsExamined(db: DatabaseSync, sweep: { sql: string; args: unknown[] }): number {
+  const marker = 'substr(credits.ref, 5)';
+  assert.ok(sweep.sql.includes(marker), '回收 SQL 的形状变了，这个计数器要跟着改');
+  // NOT EXISTS 里的这个表达式对外层的每一行各求值一次——在里面挂个自定义函数就是逐行计数。
+  let visited = 0;
+  db.function('visit', (x: unknown) => {
+    visited++;
+    return x;
+  });
+  db.prepare(sweep.sql.replace(marker, `visit(${marker})`)).all(...(sweep.args.map((v) => (v === undefined ? null : v)) as any[]));
+  return visited;
+}
+
+function quotaOf(db: DatabaseSync): number {
+  return (db.prepare('SELECT quota FROM users WHERE id = 1').get() as { quota: number }).quota;
+}
+
+test('回收器一轮只看时间窗内的预扣：账本历史再长，一轮读的行数也不涨', async () => {
+  const db = freshDB();
+  seedUser(db, 1000);
+  const old = now() - 3 * 86400;
+  seedHistory(db, 5000, old, 'old');
+  // 时间窗内：最近一小时内创建、都已结算的 30 笔（每一个正常请求都长这样）
+  seedHistory(db, 30, now() - 1800, 'new');
+
+  const d1 = asD1(db);
+  assert.equal(await reclaimAbandonedReservations({ DB: d1, CACHE: kv() } as any), 0, '全都结算过，不该退任何一笔');
+
+  const sweep = d1.calls.find((c) => /^\s*SELECT user_id, ref, delta FROM credits/.test(c.sql));
+  assert.ok(sweep, '没抓到回收器的扫描 SQL');
+  const visited = rowsExamined(db, sweep);
+  // 下界：计数器确实在数（时间窗内的 30 笔每笔都要被看一次），防止它悄悄变成恒为 0
+  assert.ok(visited >= 30, `时间窗内的 30 笔必须被检查，实际 ${visited}`);
+  // 上界：只多看时间窗内的，历史那 5000 笔一眼都不该看
+  assert.ok(visited <= 60, `一轮只该看时间窗内的 ~30 行，实际检查了 ${visited} 行（账本历史越长这个数越大）`);
+});
+
+test('窗口内更早的悬空预扣：平时一轮不碰，全量兜底（full）才退', async () => {
+  const db = freshDB();
+  seedUser(db, 1000);
+  credit(db, 'pre:42:stale', -300, 'consume', now() - 3 * 3600); // 3 小时前，悬空，已在时间窗外
+  credit(db, 'pre:42:fresh', -100, 'consume', now() - 1800); // 30 分钟前，悬空，在时间窗内
+  const env = { DB: asD1(db), CACHE: kv() } as any;
+
+  assert.equal(await reclaimAbandonedReservations(env), 1, '平时一轮只退时间窗内的那笔');
+  assert.equal(await reclaimAbandonedReservations(env), 0, '第二笔窗外的平时不碰');
+  assert.equal(quotaOf(db), 1100);
+  assert.equal(await reclaimAbandonedReservations(env, { full: true }), 1, '全量兜底退回窗口外的那笔');
+  assert.equal(await reclaimAbandonedReservations(env, { full: true }), 0, '只退一次');
+  assert.equal(quotaOf(db), 1400);
+});
+
+test('每日自检（runWatchdog）带一次全量兜底：窗口外的悬空预扣最晚一天被退回', async () => {
+  const db = freshDB();
+  seedUser(db, 1000);
+  credit(db, 'pre:42:stale', -300, 'consume', now() - 3 * 3600);
+  await runWatchdog({ DB: asD1(db), CACHE: kv() } as any);
+  assert.equal(quotaOf(db), 1300, 'watchdog 那一趟必须把窗口外的悬空预扣退掉');
 });
 
 // ------------------------------------------------------------------ 公开状态缓存

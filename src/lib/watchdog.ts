@@ -65,6 +65,14 @@ export async function runWatchdog(env: Env): Promise<WatchdogResult> {
   if (pruned) console.log(`[watchdog] 清理 ${pruned} 条过期失败事件`);
 
   /*
+   * 同样搭这趟车：预扣回收的**全量兜底**。5 分钟一轮的回收只看最近一小时（否则每轮
+   * 都要把整本账读一遍，见 SWEEP_WINDOW_SEC）；更早的、那一小时里每轮都没退成的悬空
+   * 预扣由这里每天扫一次全量补上。一天一次，读整本账的代价可以忽略。
+   */
+  const reclaimed = await reclaimAbandonedReservations(env, { full: true });
+  if (reclaimed) console.log(`[watchdog] 全量兜底退回 ${reclaimed} 笔无人认领的中继预扣`);
+
+  /*
    * 同样搭这趟车：查不到价的模型。它和账本偏差是两种毛病，但共享同一条规矩——
    * 平时不说话，一开口就是「有个东西错了，而且它自己不会喊」。
    */
@@ -174,6 +182,26 @@ export async function runSweeper(env: Env): Promise<SweepResult> {
 const RESERVATION_GRACE_SEC = 900;
 
 /**
+ * 平时一轮回收只看「这么多秒内创建的预扣」。
+ *
+ * 为什么必须有窗口：预扣行在账本里只增不删，而 `created_at < 15 分钟前` 命中的是
+ * 历史上**全部**预扣行——每一行都要再查一次有没有对应的 fin:，才得得出「没有新的
+ * 悬空预扣」这个结论。2026-11 实测：账本里 7,769 行预扣，一轮读 15,531 行，每 5 分钟
+ * 一轮 = 每天 440 万行，占整个账号 D1 读取量的近九成，而且随历史线性增长、永不回落。
+ *
+ * 取 1 小时（= 12 轮）：一笔到期的悬空预扣会被连续看到 12 次，某一轮退款失败（D1
+ * 瞬时故障）之后还有 11 次机会。比这更早、且那 12 轮都没退成的，由每天一次的
+ * 全量兜底接手（runWatchdog 传 full）——「没有预扣会永久悬空」不变，只是最晚一天。
+ */
+const SWEEP_WINDOW_SEC = 3600;
+
+export interface ReclaimOptions {
+  limit?: number;
+  /** 扫全部历史。每天一次的兜底用；默认只看最近 SWEEP_WINDOW_SEC 内创建的预扣。 */
+  full?: boolean;
+}
+
+/**
  * 退回没人认领的中继预扣。
  *
  * ## 为什么必须事后做
@@ -190,18 +218,25 @@ const RESERVATION_GRACE_SEC = 900;
  * `credits.ref` 上有唯一索引。于是退款和迟到的结算抢同一个键，谁先写谁赢，另一方被
  * 当成重复跳过——不可能既退又扣。加上 15 分钟静置期（上游超时 120s、客户端 120s，
  * 任何活着的请求都远在这之内），误退一笔正在跑的单在时间上也不成立。
+ *
+ * ## 为什么只看最近一小时
+ *
+ * 见 SWEEP_WINDOW_SEC：不加下界的话，每一轮读的都是整本账。下界不影响正确性——
+ * 更早的悬空预扣每天由 runWatchdog 的全量兜底扫一遍。
  */
-export async function reclaimAbandonedReservations(env: Env, limit = 100): Promise<number> {
+export async function reclaimAbandonedReservations(env: Env, opts: ReclaimOptions = {}): Promise<number> {
+  const { limit = 100, full = false } = opts;
   const cutoff = Math.floor(Date.now() / 1000) - RESERVATION_GRACE_SEC;
   let rows: { user_id: number; ref: string; delta: number }[] = [];
   try {
     const result = await env.DB.prepare(
       `SELECT user_id, ref, delta FROM credits
-        WHERE reason = 'consume' AND ref LIKE 'pre:%' AND created_at < ?
+        WHERE reason = 'consume' AND ref LIKE 'pre:%' AND created_at < ? AND created_at >= ?
           AND NOT EXISTS (SELECT 1 FROM credits f WHERE f.ref = 'fin:' || substr(credits.ref, 5))
         LIMIT ?`,
     )
-      .bind(cutoff, limit)
+      // 全量兜底时下界取 0：SQL 文本不变（同一份预编译语句），只是范围不同。
+      .bind(cutoff, full ? 0 : cutoff - SWEEP_WINDOW_SEC, limit)
       .all<{ user_id: number; ref: string; delta: number }>();
     rows = result.results ?? [];
   } catch (error) {

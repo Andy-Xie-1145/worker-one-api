@@ -44,6 +44,26 @@ export interface InboundRawBody {
 }
 
 /**
+ * 上游**原样的** reasoning 输出项：Responses 适配器把它挂在 hub chunk 上，编码器取用。
+ *
+ * 符号键（同 INBOUND_RAW）：JSON.stringify 与对象展开都会忽略，不会漏进 chat 客户端的
+ * 响应。值有两种：
+ *   - `{ id }`：上游刚开了 reasoning 项（output_item.added）——编码器用**上游的真 ID** 开项；
+ *   - 完整的上游 item：上游收口了这一项（output_item.done）——编码器**原样**交给客户端。
+ *
+ * 为什么需要：客户端（如 DSH）会把收到的 reasoning 项原样发回来，上游靠 ID +
+ * encrypted_content 接着上一轮想。以前网关只给客户端「自己编的 ID + 摘要」，上游
+ * 查无此物（2026-11-27：DSH 从第二轮起每个请求都 404）。
+ */
+export const REASONING_ITEM = Symbol('reasoning_item');
+
+/**
+ * 上游最终响应里的 output 数组（非流式响应体上，或带 finish_reason 的收尾 chunk 上）。
+ * 编码器收尾时用它把 reasoning 项校准成上游原样：见 responses-inbound.ts。
+ */
+export const UPSTREAM_OUTPUT = Symbol('upstream_output');
+
+/**
  * 'decisions' 是 OpenRouter 的 Decisions API（见 relay/decisions.ts）：请求体和
  * 响应都不是 chat 形状，只有选路/计费/重试和其它模式共用。
  */
@@ -56,6 +76,11 @@ export interface AdaptorContext {
   /** Model name the client asked for — what gets billed and echoed back. */
   requestedModel: string;
   mode: RelayMode;
+  /**
+   * 客户端说的是哪种方言（relay 填）。只有 Responses 客户端消费「上游原样的推理项」
+   * （见 REASONING_ITEM / UPSTREAM_OUTPUT）；别的方言不该为它多产生中枢 chunk。
+   */
+  inboundDialect?: 'openai' | 'anthropic' | 'responses' | 'gemini';
   /** Path suffix after /v1, e.g. "chat/completions". */
   path: string;
   config: Record<string, any>;

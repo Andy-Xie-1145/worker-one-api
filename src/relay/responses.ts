@@ -1,4 +1,4 @@
-import { type Adaptor, type AdaptorContext, type BuiltRequest, type ChatRequest, type InboundRawBody, type StreamState, joinURL } from './adaptor';
+import { type Adaptor, type AdaptorContext, type BuiltRequest, type ChatRequest, type InboundRawBody, type StreamState, REASONING_ITEM, UPSTREAM_OUTPUT, joinURL } from './adaptor';
 import type { Usage } from '../lib/billing';
 import { apiPrefix, normalizeUsage } from './openai';
 import { buildDecisionsRequest } from './decisions';
@@ -173,6 +173,8 @@ export const openaiResponsesAdaptor: Adaptor = {
       choices: [{ index: 0, message, finish_reason: toolCalls.length ? 'tool_calls' : 'stop' }],
       usage: responsesUsage(json?.usage),
     };
+    // 上游原样的 output 挂在符号键上（JSON 看不见）：Responses 入站的客户端拿它，见 chatResponseToResponses。
+    if (ctx.inboundDialect === 'responses' && Array.isArray(json?.output) && json.output.length) (body as any)[UPSTREAM_OUTPUT] = json.output;
     return { body, usage: normalizeUsage(responsesUsage(json?.usage)) };
   },
 
@@ -203,6 +205,11 @@ export const openaiResponsesAdaptor: Adaptor = {
       }
       case 'response.output_item.added': {
         const item = json.item;
+        if (item?.type === 'reasoning') {
+          // 记下上游开的是哪一项：后面的推理增量带着这个真 ID 去开客户端那边的项。
+          state.reasoningItemId = String(item.id ?? '');
+          return { chunks: [] };
+        }
         if (item?.type === 'function_call') {
           const itemId = String(item.id ?? '');
           const index = Number(state.toolIndex ?? 0);
@@ -225,7 +232,21 @@ export const openaiResponsesAdaptor: Adaptor = {
       case 'response.reasoning_summary_text.delta':
       case 'response.reasoning_text.delta': {
         const delta = typeof json.delta === 'string' ? json.delta : '';
-        return delta ? { chunks: [chunk({ reasoning_content: delta })] } : { chunks: [] };
+        if (!delta) return { chunks: [] };
+        const c: any = chunk({ reasoning_content: delta });
+        // 带上这一项在上游那边的真 ID（见 REASONING_ITEM）。
+        const itemId = String(json.item_id ?? state.reasoningItemId ?? '');
+        if (itemId && ctx.inboundDialect === 'responses') c[REASONING_ITEM] = { id: itemId };
+        return { chunks: [c] };
+      }
+      case 'response.output_item.done': {
+        // 推理项收口：把上游原样的整项（真 ID + encrypted_content）交给编码器。
+        const item = json.item;
+        // 只有 Responses 客户端消费它：别的方言不必多收一个空增量的中枢 chunk。
+        if (ctx.inboundDialect !== 'responses' || item?.type !== 'reasoning' || !item?.id) return { chunks: [] };
+        const c: any = chunk({});
+        c[REASONING_ITEM] = item;
+        return { chunks: [c] };
       }
       case 'response.function_call_arguments.delta': {
         if (typeof json.delta !== 'string' || !json.delta) return { chunks: [] };
@@ -249,9 +270,12 @@ export const openaiResponsesAdaptor: Adaptor = {
          */
         const outputs: any[] = Array.isArray(json.response?.output) ? json.response.output : [];
         const hasFunctionCall = outputs.some((i) => i?.type === 'function_call') || Number(state.toolIndex ?? 0) > 0;
+        // 上游最终响应的 output 挂在收尾 chunk 上（符号键，见 UPSTREAM_OUTPUT）：编码器收尾时校准 reasoning 项。
+        const finalChunk: any = chunk({}, hasFunctionCall ? 'tool_calls' : 'stop');
+        if (outputs.length && ctx.inboundDialect === 'responses') finalChunk[UPSTREAM_OUTPUT] = outputs;
         return {
           chunks: [
-            chunk({}, hasFunctionCall ? 'tool_calls' : 'stop'),
+            finalChunk,
             { id: state.id, object: 'chat.completion.chunk', created: state.created, model: ctx.requestedModel, choices: [], usage },
           ],
           usage,
@@ -265,8 +289,11 @@ export const openaiResponsesAdaptor: Adaptor = {
        */
       case 'response.incomplete': {
         const usage = responsesUsage(json.response?.usage);
+        const finalChunk: any = { id: state.id, object: 'chat.completion.chunk', created: state.created, model: ctx.requestedModel, choices: [{ index: 0, delta: {}, finish_reason: 'length' }], ...(usage ? { usage } : {}) };
+        // 截断的响应同理：已经生成的 reasoning 项也要是上游原样的。
+        if (ctx.inboundDialect === 'responses' && Array.isArray(json.response?.output) && json.response.output.length) finalChunk[UPSTREAM_OUTPUT] = json.response.output;
         return {
-          chunks: [{ id: state.id, object: 'chat.completion.chunk', created: state.created, model: ctx.requestedModel, choices: [{ index: 0, delta: {}, finish_reason: 'length' }], ...(usage ? { usage } : {}) }],
+          chunks: [finalChunk],
           usage,
           done: true,
         };

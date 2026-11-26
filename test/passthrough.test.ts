@@ -249,7 +249,7 @@ test('跨方言自动打点可被渠道 config.no_auto_cache 关闭', async () =
  * 真实事故（2026-11-27）：DSH 经网关用 Responses 推理模型，从第二轮起每个请求都 404：
  *   Item with id 'rs_resp_0df6…_0' not found. Items are not persisted when `store` is set to false.
  *
- * 链条：网关把上游的推理项翻成中枢的 reasoning_content，再重新编码给客户端时造了一个
+ * 当时的链条（修复前）：网关把上游的推理项翻成中枢的 reasoning_content，再重新编码给客户端时造了一个
  * **新 ID**（`rs_<响应ID>_<序号>`，见 responses-inbound.ts 的编码器）且**不带
  * encrypted_content** → DSH 把这个项原样存下、下一轮原样放进 input 发回 → 直通把它
  * 原样转给上游 → 上游查无此物。翻译路径本来会把推理项丢掉，所以假 ID 以前从没到过上游。
@@ -259,8 +259,9 @@ test('跨方言自动打点可被渠道 config.no_auto_cache 关闭', async () =
  */
 const REAL_REASONING = { type: 'reasoning', id: 'rs_076328f6412554fe016b087affde0487d28e451d90fb97608b', status: 'completed', summary: [{ type: 'summary_text', text: 'Let me compute.' }], encrypted_content: 'enc-real' };
 const REAL_MESSAGE = { type: 'message', id: 'msg_076328f6b', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: '391' }] };
-function statefulResponsesUpstream() {
+function statefulResponsesUpstream(opts: { output?: any[]; summaryDelta?: boolean; omitReasoningDone?: boolean } = {}) {
   const stored = new Set<string>();
+  const output = opts.output ?? [REAL_REASONING, REAL_MESSAGE];
   const json = (status: number, payload: unknown) => new Response(JSON.stringify(payload), { status, headers: { 'Content-Type': 'application/json' } });
   return (body: any): Response => {
     for (const item of Array.isArray(body?.input) ? body.input : []) {
@@ -268,28 +269,32 @@ function statefulResponsesUpstream() {
         return json(404, { error: { message: `Item with id '${item.id}' not found. Items are not persisted when \`store\` is set to false. Try again with \`store\` set to true, or remove this item from your input.`, type: 'invalid_request_error', code: null } });
       }
     }
-    if (body?.store === true) stored.add(REAL_REASONING.id);
-    const response = { id: 'resp_0df6951825d76589016b047c304d8087d2a998167faddb5e6f', object: 'response', status: 'completed', model: 'resp-model', output: [REAL_REASONING, REAL_MESSAGE], usage: { input_tokens: 20, output_tokens: 10, total_tokens: 30 } };
+    if (body?.store === true) for (const item of output) if (item.type === 'reasoning') stored.add(item.id);
+    const response = { id: 'resp_0df6951825d76589016b047c304d8087d2a998167faddb5e6f', object: 'response', status: 'completed', model: 'resp-model', output, usage: { input_tokens: 20, output_tokens: 10, total_tokens: 30 } };
     if (!body?.stream) return json(200, response);
     const ev = (type: string, data: Record<string, unknown>) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
-    return new Response(
-      ev('response.created', { response: { ...response, status: 'in_progress', output: [] } }) +
-        ev('response.output_item.added', { output_index: 0, item: { ...REAL_REASONING, status: 'in_progress', summary: [] } }) +
-        ev('response.reasoning_summary_text.delta', { item_id: REAL_REASONING.id, output_index: 0, summary_index: 0, delta: 'Let me compute.' }) +
-        ev('response.output_item.done', { output_index: 0, item: REAL_REASONING }) +
-        ev('response.output_item.added', { output_index: 1, item: { ...REAL_MESSAGE, status: 'in_progress', content: [] } }) +
-        ev('response.output_text.delta', { item_id: REAL_MESSAGE.id, output_index: 1, content_index: 0, delta: '391' }) +
-        ev('response.output_item.done', { output_index: 1, item: REAL_MESSAGE }) +
-        ev('response.completed', { response }) +
-        'data: [DONE]\n\n',
-      { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
-    );
+    // 事件序列照抄真实上游（2026-11-26 直连抓到的那一次）：每个输出项 added → 增量 → done，
+    // 推理项在 added 时就带着（还不完整的）encrypted_content，最后 response.completed。
+    let stream = ev('response.created', { response: { ...response, status: 'in_progress', output: [] } });
+    output.forEach((item, index) => {
+      const opening = item.type === 'reasoning' ? { ...item, status: 'in_progress', summary: [] } : { ...item, status: 'in_progress', content: [] };
+      stream += ev('response.output_item.added', { output_index: index, item: opening });
+      if (item.type === 'reasoning' && opts.summaryDelta !== false) {
+        for (const part of item.summary ?? []) stream += ev('response.reasoning_summary_text.delta', { item_id: item.id, output_index: index, summary_index: 0, delta: part.text });
+      } else if (item.type === 'message') {
+        stream += ev('response.output_text.delta', { item_id: item.id, output_index: index, content_index: 0, delta: item.content[0].text });
+      }
+      if (!(item.type === 'reasoning' && opts.omitReasoningDone)) stream += ev('response.output_item.done', { output_index: index, item });
+    });
+    return new Response(stream + ev('response.completed', { response }) + 'data: [DONE]\n\n', {
+      status: 200, headers: { 'Content-Type': 'text/event-stream' },
+    });
   };
 }
 
 const ask = (text: string) => ({ type: 'message', role: 'user', content: [{ type: 'input_text', text }] });
 
-test('回传网关自己造的推理项（DSH 的做法）不再 404', async () => {
+test('客户端拿到的是上游原样的推理项（真 ID + encrypted_content），发回去上游能接着想', async () => {
   const { env } = setup();
   const mock = mockUpstream(statefulResponsesUpstream());
   try {
@@ -303,9 +308,15 @@ test('回传网关自己造的推理项（DSH 的做法）不再 404', async () 
       .map((l) => JSON.parse(l.slice(6)));
     const reasoningDone = events.find((e) => e.type === 'response.output_item.done' && e.item?.type === 'reasoning');
     assert.ok(reasoningDone, '客户端必须收到推理项（DSH 靠它归档思考过程）');
-    // 钉住现状：网关发给客户端的推理项是改写过的——ID 是 rs_<响应ID>_<序号>，没有 encrypted_content
-    assert.match(reasoningDone.item.id, /^rs_resp_0df6951825d76589016b047c304d8087d2a998167faddb5e6f_\d+$/);
-    assert.equal(reasoningDone.item.encrypted_content, undefined);
+    // 开项事件和摘要增量就必须用上游的真 ID（DSH 等客户端靠 item_id 把事件归到同一个项上）
+    const reasoningAdded = events.find((e) => e.type === 'response.output_item.added' && e.item?.type === 'reasoning');
+    assert.equal(reasoningAdded.item.id, REAL_REASONING.id, '开项事件必须用上游的真 ID，而不是网关编的');
+    assert.equal(events.find((e) => e.type === 'response.reasoning_summary_text.delta').item_id, REAL_REASONING.id);
+    // 收口事件里的项就是上游那一项：真 ID、摘要、encrypted_content 一个不少
+    assert.deepEqual(reasoningDone.item, REAL_REASONING);
+    const completed = events.find((e) => e.type === 'response.completed');
+    assert.deepEqual(completed.response.output[0], REAL_REASONING, '最终响应对象里的推理项也必须是上游原样');
+    assert.equal(completed.response.output[1].type, 'message');
 
     // 第二轮：DSH 把这个推理项**原样**放进 input 发回（store 仍然是 false）
     const r2 = await call(env, '/v1/responses', {
@@ -315,7 +326,9 @@ test('回传网关自己造的推理项（DSH 的做法）不再 404', async () 
     const text2 = await r2.text();
     assert.equal(r2.status, 200, `请求不该失败：${text2.slice(0, 240)}`);
     assert.equal(mock.sent.length, 2);
-    assert.equal(JSON.stringify(mock.sent[1].body.input).includes(reasoningDone.item.id), false, '网关造的推理项不该被转给上游');
+    const echoed = mock.sent[1].body.input.find((i: any) => i.type === 'reasoning');
+    assert.equal(echoed?.id, REAL_REASONING.id, '上游必须收到 DSH 发回的那个推理项');
+    assert.equal(echoed?.encrypted_content, 'enc-real', '带着 encrypted_content，上游才能接着上一轮想');
   } finally { mock.restore(); }
 });
 
@@ -354,6 +367,94 @@ test('客户端显式 store:true（选择上游有状态）时，引用项原样
     const text = await res.text();
     assert.equal(res.status, 200, `store:true 下上游留过档，引用应当可用：${text.slice(0, 240)}`);
     assert.equal(mock.sent[1].body.input[1].id, 'rs_076328f6412554fe016b087affde0487d28e451d90fb97608b');
+  } finally { mock.restore(); }
+});
+
+/*
+ * 修完之后的要求（下面几条测试）：Responses 入站 → Responses 上游时，客户端拿到的推理项
+ * **就是上游原样的那一项**——真 ID、摘要、encrypted_content。这样客户端把它发回来时
+ * 上游能接着上一轮想（官方文档建议的做法），网关不必再删它。删引用项的兜底仍然保留：
+ * 拿不到 encrypted_content 的上游、不合规的事件流，都退回「删掉」而不是 404。
+ */
+const sseEvents = (text: string) => text.split('\n').filter((l) => l.startsWith('data: ') && !l.includes('[DONE]'))
+  .map((l) => JSON.parse(l.slice(6)));
+const reasoningDones = (events: any[]) => events.filter((e) => e.type === 'response.output_item.done' && e.item?.type === 'reasoning');
+/** DSH 的首轮请求形状：流式、store:false、要 encrypted_content。 */
+const FIRST_TURN = { model: 'resp-model', input: '17*23=?', stream: true, store: false, include: ['reasoning.encrypted_content'], reasoning: { effort: 'medium', summary: 'auto' } };
+
+test('推理项没有摘要文本时，客户端照样拿到它（encrypted_content 在里面）', async () => {
+  const { env } = setup();
+  const silent = { ...REAL_REASONING, id: 'rs_silent0000000000000000000000000000000000000', summary: [] };
+  const mock = mockUpstream(statefulResponsesUpstream({ output: [silent, REAL_MESSAGE], summaryDelta: false }));
+  try {
+    const res = await call(env, '/v1/responses', FIRST_TURN);
+    assert.equal(res.status, 200);
+    const events = sseEvents(await res.text());
+    assert.deepEqual(reasoningDones(events).map((e) => e.item), [silent], '一个摘要增量都没有的推理项也必须原样交给客户端');
+    assert.deepEqual(events.find((e) => e.type === 'response.completed').response.output[0], silent);
+  } finally { mock.restore(); }
+});
+
+test('上游连出两个推理项：各用各的真 ID，数量和顺序不变', async () => {
+  const { env } = setup();
+  const SECOND = { ...REAL_REASONING, id: 'rs_second00000000000000000000000000000000000001', encrypted_content: 'enc-second', summary: [{ type: 'summary_text', text: 'Second thought.' }] };
+  const mock = mockUpstream(statefulResponsesUpstream({ output: [REAL_REASONING, SECOND, REAL_MESSAGE] }));
+  try {
+    const res = await call(env, '/v1/responses', FIRST_TURN);
+    assert.equal(res.status, 200);
+    const events = sseEvents(await res.text());
+    assert.deepEqual(
+      events.filter((e) => e.type === 'response.output_item.added').map((e) => [e.output_index, e.item.type, e.item.id]),
+      [[0, 'reasoning', REAL_REASONING.id], [1, 'reasoning', SECOND.id], [2, 'message', events.find((e) => e.type === 'response.completed').response.output[2].id]],
+    );
+    assert.deepEqual(
+      reasoningDones(events).map((e) => [e.output_index, e.item.id, e.item.encrypted_content]),
+      [[0, REAL_REASONING.id, 'enc-real'], [1, SECOND.id, 'enc-second']],
+    );
+    const output = events.find((e) => e.type === 'response.completed').response.output;
+    assert.deepEqual(output.slice(0, 2), [REAL_REASONING, SECOND]);
+  } finally { mock.restore(); }
+});
+
+test('上游漏发推理项的 output_item.done：从最终响应里补回原项，两项不串、不重复', async () => {
+  const { env } = setup();
+  const SECOND = { ...REAL_REASONING, id: 'rs_second00000000000000000000000000000000000001', encrypted_content: 'enc-second', summary: [{ type: 'summary_text', text: 'Second thought.' }] };
+  const mock = mockUpstream(statefulResponsesUpstream({ output: [REAL_REASONING, SECOND, REAL_MESSAGE], omitReasoningDone: true }));
+  try {
+    const res = await call(env, '/v1/responses', FIRST_TURN);
+    assert.equal(res.status, 200);
+    const events = sseEvents(await res.text());
+    const output = events.find((e) => e.type === 'response.completed').response.output;
+    assert.deepEqual(output.slice(0, 2), [REAL_REASONING, SECOND], '最终响应里必须是上游原样的两项，顺序不变');
+    assert.equal(output.filter((i: any) => i.type === 'reasoning').length, 2, '不能多也不能少');
+    assert.deepEqual(events.filter((e) => e.type === 'response.output_item.added').map((e) => e.item.id).slice(0, 2), [REAL_REASONING.id, SECOND.id], '两个推理项各有自己的项，不串成一个');
+  } finally { mock.restore(); }
+});
+
+test('非流式：输出里是上游原样的推理项', async () => {
+  const { env } = setup();
+  const mock = mockUpstream(statefulResponsesUpstream());
+  try {
+    const res = await call(env, '/v1/responses', { ...FIRST_TURN, stream: false });
+    assert.equal(res.status, 200);
+    const json: any = await res.json();
+    assert.deepEqual(json.output, [REAL_REASONING, REAL_MESSAGE]);
+  } finally { mock.restore(); }
+});
+
+test('chat 入站的客户端看不到 Responses 专有字段（挂在符号键上，不参与序列化）', async () => {
+  const { env } = setup();
+  const mock = mockUpstream(statefulResponsesUpstream());
+  try {
+    const res = await call(env, '/v1/chat/completions', { model: 'resp-model', stream: true, messages: [{ role: 'user', content: '17*23=?' }] });
+    assert.equal(res.status, 200);
+    const text = await res.text();
+    assert.ok(text.includes('reasoning_content'), '推理文本照常以 chat 的 reasoning_content 给出');
+    for (const leak of ['encrypted_content', 'enc-real', 'reasoning_item']) assert.equal(text.includes(leak), false, `不应出现 ${leak}`);
+    // 除了收尾那一个，不该多出「空 delta、无 finish_reason」的 chunk：推理项的收口只服务 Responses 客户端
+    const chunks = sseEvents(text).filter((c: any) => c.choices?.[0]);
+    const stray = chunks.filter((c: any) => Object.keys(c.choices[0].delta ?? {}).length === 0 && !c.choices[0].finish_reason);
+    assert.deepEqual(stray, [], 'chat 客户端不该看到多余的中枢 chunk');
   } finally { mock.restore(); }
 });
 

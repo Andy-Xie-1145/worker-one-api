@@ -1,4 +1,4 @@
-import type { ChatRequest } from './adaptor';
+import { type ChatRequest, REASONING_ITEM, UPSTREAM_OUTPUT } from './adaptor';
 import type { Usage } from '../lib/billing';
 
 /**
@@ -202,22 +202,30 @@ export function chatResponseToResponses(chat: any, model: string): any {
   const choice = chat?.choices?.[0] ?? {};
   const msg = choice.message ?? {};
   const id = String(chat?.id ?? '');
-  const output: any[] = [];
+  const rebuilt: any[] = [];
+
+  /*
+   * Responses 上游原样的 output（同方言时由 UPSTREAM_OUTPUT 带来）优先。推理项带着真 ID
+   * 和 encrypted_content，客户端发回来上游才能接着想；其余项类型（联网搜索之类）也比
+   * 重新拼的更忠实。拿不到（chat / Anthropic 上游）才用中枢的文本重新拼。
+   */
+  const upstreamOutput = (chat as any)?.[UPSTREAM_OUTPUT];
+  const output: any[] = Array.isArray(upstreamOutput) && upstreamOutput.length ? upstreamOutput : rebuilt;
 
   const reasoning = reasoningText(msg);
   if (reasoning) {
-    output.push({ id: `rs_${id || 'r'}`, type: 'reasoning', status: 'completed', summary: [{ type: 'summary_text', text: reasoning }] });
+    rebuilt.push({ id: `rs_${id || 'r'}`, type: 'reasoning', status: 'completed', summary: [{ type: 'summary_text', text: reasoning }] });
   }
   const text = chatContentText(msg.content);
   if (text) {
-    output.push({
+    rebuilt.push({
       id: `msg_${id || 'm'}`,
       type: 'message', role: 'assistant', status: 'completed',
       content: [{ type: 'output_text', text, annotations: [] }],
     });
   }
   for (const tc of msg.tool_calls ?? []) {
-    output.push({
+    rebuilt.push({
       id: `fc_${String(tc.id ?? '')}`,
       type: 'function_call',
       status: 'completed',
@@ -282,6 +290,8 @@ export interface ResponsesEncoder {
   /** 上游 usage 明细（部分上游只在最后一个 chunk 给）。 */
   cachedTokens: number;
   reasoningTokens: number;
+  /** 上游最终响应里的 output（Responses 上游经 UPSTREAM_OUTPUT 带来）：收尾时用它把 reasoning 项校准成上游原样。 */
+  upstreamOutput: any[] | null;
 }
 
 export function newResponsesEncoder(): ResponsesEncoder {
@@ -298,6 +308,7 @@ export function newResponsesEncoder(): ResponsesEncoder {
     finished: false,
     cachedTokens: 0,
     reasoningTokens: 0,
+    upstreamOutput: null,
   };
 }
 
@@ -363,18 +374,85 @@ function encoderDoneEvents(enc: ResponsesEncoder): string {
   return parts.sort((a, b) => a.index - b.index).map((p) => p.text).join('');
 }
 
-/** 关闭当前 reasoning 输出项：补齐官方规定的 done 事件三连，并把成品存进 closedItems。没开着就返回空串。 */
-function closeReasoningItem(enc: ResponsesEncoder): string {
+/**
+ * 开一个 reasoning 输出项。ID 优先用上游的：客户端靠 item_id 把后续事件归到同一个项上，
+ * 网关编的 ID 会和收口事件里的上游真 ID 对不上。`summaryPart=false` 用于只为交付上游
+ * 原样的项而开（不会有摘要增量），那就别声明一个永远不会收口的摘要分片。
+ */
+function startReasoningItem(enc: ResponsesEncoder, upstreamId?: string, summaryPart = true): { state: ReasoningState; events: string } {
+  const index = enc.nextIndex++;
+  // id 必须带 index：HPD 会拆多个 reasoning item，responseId 对它们是相同的。
+  const itemId = upstreamId || `rs_${enc.responseId || Date.now()}_${index}`;
+  return {
+    state: { index, itemId, acc: '' },
+    events:
+      sse('response.output_item.added', {
+        type: 'response.output_item.added', output_index: index,
+        item: { id: itemId, type: 'reasoning', status: 'in_progress', summary: [] },
+      }) +
+      (summaryPart
+        ? sse('response.reasoning_summary_part.added', {
+            type: 'response.reasoning_summary_part.added', item_id: itemId, output_index: index, summary_index: 0,
+            part: { type: 'summary_text', text: '' },
+          })
+        : ''),
+  };
+}
+
+/** 开一个 reasoning 输出项并记到编码器上，返回开项事件。 */
+function openReasoningItem(enc: ResponsesEncoder, upstreamId?: string, summaryPart = true): string {
+  const started = startReasoningItem(enc, upstreamId, summaryPart);
+  enc.reasoning = started.state;
+  return started.events;
+}
+
+/**
+ * 关闭当前 reasoning 输出项：补齐官方规定的 done 事件，并把成品存进 closedItems。没开着就返回空串。
+ *
+ * `upstreamItem` 是上游原样的整项——有就**原样**交给客户端：真 ID、摘要、encrypted_content
+ * 一个不少（客户端把它发回来，上游才能接着上一轮想）。摘要的两个 done 事件仍按我们实际
+ * 发过的增量来。没有上游项（chat / Anthropic 上游）才用攒下来的摘要自己拼一个。
+ */
+function closeReasoningItem(enc: ResponsesEncoder, upstreamItem?: any): string {
   if (!enc.reasoning) return '';
   const { index, itemId, acc } = enc.reasoning;
   enc.reasoning = null;
-  const item = { id: itemId, type: 'reasoning', status: 'completed', summary: [{ type: 'summary_text', text: acc }] };
+  const item = upstreamItem ?? { id: itemId, type: 'reasoning', status: 'completed', summary: [{ type: 'summary_text', text: acc }] };
   enc.closedItems.push({ index, item });
-  return (
-    sse('response.reasoning_summary_text.done', { type: 'response.reasoning_summary_text.done', item_id: itemId, output_index: index, summary_index: 0, text: acc }) +
-    sse('response.reasoning_summary_part.done', { type: 'response.reasoning_summary_part.done', item_id: itemId, output_index: index, summary_index: 0, part: { type: 'summary_text', text: acc } }) +
-    sse('response.output_item.done', { type: 'response.output_item.done', output_index: index, item })
-  );
+  const summaryDone = acc
+    ? sse('response.reasoning_summary_text.done', { type: 'response.reasoning_summary_text.done', item_id: itemId, output_index: index, summary_index: 0, text: acc }) +
+      sse('response.reasoning_summary_part.done', { type: 'response.reasoning_summary_part.done', item_id: itemId, output_index: index, summary_index: 0, part: { type: 'summary_text', text: acc } })
+    : '';
+  return summaryDone + sse('response.output_item.done', { type: 'response.output_item.done', output_index: index, item });
+}
+
+/**
+ * 收尾时用上游最终响应里的 output 校准 reasoning 项，返回要补发的事件。
+ *
+ *   - 已经交给客户端的 → 换成最终版本（有的上游在 done 事件里给的 encrypted_content 不完整，
+ *     完整的只在最终响应里；客户端两处都会看）；
+ *   - 还开着的（上游没发 done 就直接收尾）→ 按原样收口；
+ *   - 从没交付过的 → 现开现收一份。
+ *
+ * 拿不到上游 output 时什么都不做，仍按攒下来的摘要收口。
+ */
+function reconcileReasoningItems(enc: ResponsesEncoder): string {
+  let out = '';
+  for (const item of enc.upstreamOutput ?? []) {
+    if (item?.type !== 'reasoning' || !item?.id) continue;
+    const id = String(item.id);
+    const closed = enc.closedItems.find((c) => c.item?.type === 'reasoning' && String(c.item.id) === id);
+    if (closed) {
+      closed.item = item;
+    } else if (enc.reasoning && enc.reasoning.itemId === id) {
+      out += closeReasoningItem(enc, item);
+    } else {
+      // 还开着**别的**推理项（最终响应里没有它）：先按攒下来的内容收口，不能让它无声消失。
+      out += closeReasoningItem(enc);
+      out += openReasoningItem(enc, id, false) + closeReasoningItem(enc, item);
+    }
+  }
+  return out;
 }
 
 function sse(event: string, data: unknown): string {
@@ -425,29 +503,34 @@ export function encodeResponsesChunk(enc: ResponsesEncoder, chatChunk: any, mode
   // finish_reason：'length' 在最终事件里表达为 response.incomplete（截断不是成功）。
   const finish = choice?.finish_reason;
   if (finish) enc.finishReason = String(finish);
+  // 上游最终响应的 output（Responses 上游经 UPSTREAM_OUTPUT 挂在收尾 chunk 上）：收尾时校准 reasoning 项。
+  const upstreamOutput = (chatChunk as any)?.[UPSTREAM_OUTPUT];
+  if (Array.isArray(upstreamOutput) && upstreamOutput.length) enc.upstreamOutput = upstreamOutput;
 
   // 推理内容：先开 reasoning 输出项，再逐个 delta。
   const reasoningDelta = typeof delta?.reasoning_content === 'string' ? delta.reasoning_content : '';
+  // Responses 上游原样的 reasoning 项（符号键，见 REASONING_ITEM）：{ id } = 上游刚开项；整项 = 上游收口。
+  const raw = (chatChunk as any)?.[REASONING_ITEM];
   if (reasoningDelta) {
+    // 增量换到了上游的另一项（上游漏发 done 时靠 item_id 分辨边界）：先把前一项收了。
+    if (enc.reasoning && raw?.id && enc.reasoning.itemId !== String(raw.id)) out += closeReasoningItem(enc);
+    // 显式赋值再收窄：TS 看不出别的函数里给 enc.reasoning 赋过值。
     if (!enc.reasoning) {
-      const index = enc.nextIndex++;
-      // id 必须带 index：HPD 会拆多个 reasoning item，responseId 对它们是相同的。
-      const itemId = `rs_${enc.responseId || Date.now()}_${index}`;
-      enc.reasoning = { index, itemId, acc: '' };
-      out += sse('response.output_item.added', {
-        type: 'response.output_item.added', output_index: index,
-        item: { id: itemId, type: 'reasoning', status: 'in_progress', summary: [] },
-      });
-      out += sse('response.reasoning_summary_part.added', {
-        type: 'response.reasoning_summary_part.added', item_id: itemId, output_index: index, summary_index: 0,
-        part: { type: 'summary_text', text: '' },
-      });
+      const started = startReasoningItem(enc, raw?.id ? String(raw.id) : undefined);
+      enc.reasoning = started.state;
+      out += started.events;
     }
     enc.reasoning.acc += reasoningDelta;
     out += sse('response.reasoning_summary_text.delta', {
       type: 'response.reasoning_summary_text.delta', item_id: enc.reasoning.itemId,
       output_index: enc.reasoning.index, summary_index: 0, delta: reasoningDelta,
     });
+  } else if (raw?.type === 'reasoning' && raw.id) {
+    // 上游收口了这个推理项：没开过就现开（有的推理项一个摘要增量都没有），然后原样交给客户端。
+    const id = String(raw.id);
+    if (enc.reasoning && enc.reasoning.itemId !== id) out += closeReasoningItem(enc);
+    if (!enc.reasoning) out += openReasoningItem(enc, id, false);
+    out += closeReasoningItem(enc, raw);
   }
 
   // 文本增量。正文开始前先收口开着的 reasoning 项——HPD 这类上游把推理拆成多段
@@ -531,6 +614,8 @@ export function finishResponsesStream(enc: ResponsesEncoder, model: string, usag
       response: { ...baseResponse(enc.responseId, model, 'failed'), error: { code: 'upstream_error', message: enc.errorMsg } },
     });
   }
+  // 推理项校准成上游原样——必须在下面构建 output 和补发 done 事件**之前**：它会收口还开着的项。
+  const reconciled = reconcileReasoningItems(enc);
   const incomplete = enc.finishReason === 'length';
   const response: any = {
     ...baseResponse(enc.responseId, model, incomplete ? 'incomplete' : 'completed'),
@@ -549,6 +634,7 @@ export function finishResponsesStream(enc: ResponsesEncoder, model: string, usag
   if (incomplete) response.incomplete_details = { reason: 'max_output_tokens' };
   return (
     opening +
+    reconciled +
     encoderDoneEvents(enc) +
     sse(incomplete ? 'response.incomplete' : 'response.completed', {
       type: incomplete ? 'response.incomplete' : 'response.completed',

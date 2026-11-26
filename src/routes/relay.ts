@@ -872,7 +872,7 @@ async function attemptUpstream(c: any, args: AttemptArgs): Promise<AttemptResult
 
   const upstreamModel = mapModel(channel, servedModel);
   const config = parseConfig(channel);
-  const ctx: AdaptorContext = { channel, upstreamModel, requestedModel, mode, path, config };
+  const ctx: AdaptorContext = { channel, upstreamModel, requestedModel, mode, path, config, inboundDialect: protocol };
   const adaptor = getAdaptor(channel.type);
 
   /*

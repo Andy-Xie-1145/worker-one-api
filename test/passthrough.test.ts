@@ -103,13 +103,14 @@ function setup() {
   return { db, env: env as never };
 }
 
-/** 假上游：记录实际发出的请求（url + 解析后的 body），回一个形状合法的响应。 */
-function mockUpstream(reply: () => Response) {
+/** 假上游：记录实际发出的请求（url + 解析后的 body），回一个形状合法的响应。reply 收到实际发出的 body。 */
+function mockUpstream(reply: (body: any) => Response) {
   const sent: Array<{ url: string; body: any }> = [];
   const original = globalThis.fetch;
   globalThis.fetch = (async (input: any, init?: any) => {
-    sent.push({ url: String(typeof input === 'string' ? input : input.url), body: init?.body ? JSON.parse(init.body) : null });
-    return reply();
+    const body = init?.body ? JSON.parse(init.body) : null;
+    sent.push({ url: String(typeof input === 'string' ? input : input.url), body });
+    return reply(body);
   }) as any;
   return { sent, restore: () => (globalThis.fetch = original) };
 }
@@ -241,6 +242,118 @@ test('跨方言自动打点可被渠道 config.no_auto_cache 关闭', async () =
     });
     assert.equal(res.status, 200);
     assert.equal(JSON.stringify(mock.sent[0].body).includes('cache_control'), false, '关掉后不得打点');
+  } finally { mock.restore(); }
+});
+
+/*
+ * 真实事故（2026-11-27）：DSH 经网关用 Responses 推理模型，从第二轮起每个请求都 404：
+ *   Item with id 'rs_resp_0df6…_0' not found. Items are not persisted when `store` is set to false.
+ *
+ * 链条：网关把上游的推理项翻成中枢的 reasoning_content，再重新编码给客户端时造了一个
+ * **新 ID**（`rs_<响应ID>_<序号>`，见 responses-inbound.ts 的编码器）且**不带
+ * encrypted_content** → DSH 把这个项原样存下、下一轮原样放进 input 发回 → 直通把它
+ * 原样转给上游 → 上游查无此物。翻译路径本来会把推理项丢掉，所以假 ID 以前从没到过上游。
+ *
+ * 这个假上游按真实上游的契约办事：store 不为 true 时什么都不留档，input 里只带 ID、
+ * 不带 encrypted_content 的推理项一律 404（报文照抄线上）。
+ */
+const REAL_REASONING = { type: 'reasoning', id: 'rs_076328f6412554fe016b087affde0487d28e451d90fb97608b', status: 'completed', summary: [{ type: 'summary_text', text: 'Let me compute.' }], encrypted_content: 'enc-real' };
+const REAL_MESSAGE = { type: 'message', id: 'msg_076328f6b', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: '391' }] };
+function statefulResponsesUpstream() {
+  const stored = new Set<string>();
+  const json = (status: number, payload: unknown) => new Response(JSON.stringify(payload), { status, headers: { 'Content-Type': 'application/json' } });
+  return (body: any): Response => {
+    for (const item of Array.isArray(body?.input) ? body.input : []) {
+      if (item?.type === 'reasoning' && !item.encrypted_content && !stored.has(item.id)) {
+        return json(404, { error: { message: `Item with id '${item.id}' not found. Items are not persisted when \`store\` is set to false. Try again with \`store\` set to true, or remove this item from your input.`, type: 'invalid_request_error', code: null } });
+      }
+    }
+    if (body?.store === true) stored.add(REAL_REASONING.id);
+    const response = { id: 'resp_0df6951825d76589016b047c304d8087d2a998167faddb5e6f', object: 'response', status: 'completed', model: 'resp-model', output: [REAL_REASONING, REAL_MESSAGE], usage: { input_tokens: 20, output_tokens: 10, total_tokens: 30 } };
+    if (!body?.stream) return json(200, response);
+    const ev = (type: string, data: Record<string, unknown>) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
+    return new Response(
+      ev('response.created', { response: { ...response, status: 'in_progress', output: [] } }) +
+        ev('response.output_item.added', { output_index: 0, item: { ...REAL_REASONING, status: 'in_progress', summary: [] } }) +
+        ev('response.reasoning_summary_text.delta', { item_id: REAL_REASONING.id, output_index: 0, summary_index: 0, delta: 'Let me compute.' }) +
+        ev('response.output_item.done', { output_index: 0, item: REAL_REASONING }) +
+        ev('response.output_item.added', { output_index: 1, item: { ...REAL_MESSAGE, status: 'in_progress', content: [] } }) +
+        ev('response.output_text.delta', { item_id: REAL_MESSAGE.id, output_index: 1, content_index: 0, delta: '391' }) +
+        ev('response.output_item.done', { output_index: 1, item: REAL_MESSAGE }) +
+        ev('response.completed', { response }) +
+        'data: [DONE]\n\n',
+      { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+    );
+  };
+}
+
+const ask = (text: string) => ({ type: 'message', role: 'user', content: [{ type: 'input_text', text }] });
+
+test('回传网关自己造的推理项（DSH 的做法）不再 404', async () => {
+  const { env } = setup();
+  const mock = mockUpstream(statefulResponsesUpstream());
+  try {
+    // 第一轮：流式。客户端照 DSH 的习惯要 store:false + encrypted_content
+    const r1 = await call(env, '/v1/responses', {
+      model: 'resp-model', input: '17*23=?', stream: true, store: false,
+      include: ['reasoning.encrypted_content'], reasoning: { effort: 'medium', summary: 'auto' },
+    });
+    assert.equal(r1.status, 200);
+    const events = (await r1.text()).split('\n').filter((l) => l.startsWith('data: ') && !l.includes('[DONE]'))
+      .map((l) => JSON.parse(l.slice(6)));
+    const reasoningDone = events.find((e) => e.type === 'response.output_item.done' && e.item?.type === 'reasoning');
+    assert.ok(reasoningDone, '客户端必须收到推理项（DSH 靠它归档思考过程）');
+    // 钉住现状：网关发给客户端的推理项是改写过的——ID 是 rs_<响应ID>_<序号>，没有 encrypted_content
+    assert.match(reasoningDone.item.id, /^rs_resp_0df6951825d76589016b047c304d8087d2a998167faddb5e6f_\d+$/);
+    assert.equal(reasoningDone.item.encrypted_content, undefined);
+
+    // 第二轮：DSH 把这个推理项**原样**放进 input 发回（store 仍然是 false）
+    const r2 = await call(env, '/v1/responses', {
+      model: 'resp-model', store: false, include: ['reasoning.encrypted_content'],
+      input: [ask('17*23=?'), reasoningDone.item, ask('再乘以 2')],
+    });
+    const text2 = await r2.text();
+    assert.equal(r2.status, 200, `请求不该失败：${text2.slice(0, 240)}`);
+    assert.equal(mock.sent.length, 2);
+    assert.equal(JSON.stringify(mock.sent[1].body.input).includes(reasoningDone.item.id), false, '网关造的推理项不该被转给上游');
+  } finally { mock.restore(); }
+});
+
+test('直通只剔除「只带引用」的输入项，自带内容的原样保留', async () => {
+  const { env } = setup();
+  const mock = mockUpstream(statefulResponsesUpstream());
+  try {
+    const res = await call(env, '/v1/responses', {
+      model: 'resp-model', store: false,
+      input: [
+        ask('hi'),
+        { type: 'reasoning', id: 'rs_resp_abc_0', status: 'completed', summary: [{ type: 'summary_text', text: '…' }] }, // 只有 ID + 摘要
+        { type: 'item_reference', id: 'msg_076328f6b' }, // 纯引用
+        { type: 'reasoning', id: 'rs_076328f6412554fe016b087affde0487d28e451d90fb97608b', encrypted_content: 'enc-real', summary: [] }, // 自带内容
+        { type: 'function_call', call_id: 'call_1', name: 'f', arguments: '{}' },
+        { type: 'function_call_output', call_id: 'call_1', output: 'ok' },
+      ],
+    });
+    assert.equal(res.status, 200);
+    assert.deepEqual(mock.sent[0].body.input.map((i: any) => i.type), ['message', 'reasoning', 'function_call', 'function_call_output']);
+    assert.equal(mock.sent[0].body.input[1].encrypted_content, 'enc-real', '带 encrypted_content 的推理项是自包含的，必须保留');
+  } finally { mock.restore(); }
+});
+
+test('客户端显式 store:true（选择上游有状态）时，引用项原样转发', async () => {
+  const { env } = setup();
+  const upstream = statefulResponsesUpstream();
+  const mock = mockUpstream(upstream);
+  try {
+    // 先用 store:true 造一次留档，再用 ID 引用它
+    await call(env, '/v1/responses', { model: 'resp-model', input: '17*23=?', store: true });
+    const res = await call(env, '/v1/responses', {
+      model: 'resp-model', store: true,
+      input: [ask('17*23=?'), { type: 'reasoning', id: 'rs_076328f6412554fe016b087affde0487d28e451d90fb97608b', summary: [] }, ask('再乘以 2')],
+    });
+    const text = await res.text();
+    assert.equal(res.status, 200, `store:true 下上游留过档，引用应当可用：${text.slice(0, 240)}`);
+    assert.equal(mock.sent[1].body.input[1].id, 'rs_076328f6412554fe016b087affde0487d28e451d90fb97608b');
   } finally { mock.restore(); }
 });
 

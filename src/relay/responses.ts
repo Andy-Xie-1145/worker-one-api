@@ -22,6 +22,30 @@ import { buildDecisionsRequest } from './decisions';
  * 有状态参数（`previous_response_id`、`store`）属于入站翻译器的拒绝范围，
  * 出站方向不存在这个问题。
  */
+/**
+ * 去掉 input 里「只带引用、不带内容」的输入项，返回新 input 和剔除的数量。
+ *
+ * 哪些算引用：`item_reference` 本身就是引用；`reasoning` 项没有 `encrypted_content`
+ * 时只剩 ID + 摘要——上游得靠 ID 去取留档的推理过程。而这条链路是无状态的（DSH
+ * 这类客户端固定发 store:false），上游什么都不留，这类项转过去**必然** 404。
+ *
+ * 真实事故（2026-11-27）：网关重新编码上游的流时，发给客户端的推理项 ID 是自己造的
+ * （`rs_<响应ID>_<序号>`，见 responses-inbound.ts 的编码器），且不带 encrypted_content。
+ * DSH 把它原样存下、下一轮原样发回，直通又原样转给上游——上游查无此物，而且这个项
+ * 一直留在会话历史里，所以之后**每个**请求都 404。翻译路径原本会把推理项丢掉，
+ * 这个假 ID 以前从没到过上游。
+ *
+ * 自带 encrypted_content 的 reasoning 项是自包含的，保留——那正是无状态续接推理的
+ * 正确做法，上游认。
+ */
+function stripReferenceOnlyItems(input: unknown): { input: unknown; removed: number } {
+  if (!Array.isArray(input)) return { input, removed: 0 };
+  const isReferenceOnly = (item: any) =>
+    item?.type === 'item_reference' || (item?.type === 'reasoning' && !item.encrypted_content);
+  const kept = input.filter((item) => !isReferenceOnly(item));
+  return { input: kept, removed: input.length - kept.length };
+}
+
 export const openaiResponsesAdaptor: Adaptor = {
   name: 'openai-responses',
   label: 'OpenAI Responses',
@@ -83,9 +107,10 @@ export const openaiResponsesAdaptor: Adaptor = {
   /**
    * 同方言直通（Responses 入站 → openai-responses 渠道）：原样发客户端 body。
    *
-   * 只替换 model、按我们判定的 stream 归一，并剔除网关承担不了的两个字段：
+   * 只替换 model、按我们判定的 stream 归一，并剔除网关承担不了的东西：
    *   - `previous_response_id`：本网关无状态（入站翻译层已 400，这里防御性再删一次）
    *   - `background`：异步响应会绕过中继的流式/结算路径
+   *   - 只带引用的输入项（见 stripReferenceOnlyItems）：上游不留档，转过去必然 404
    * 其余 `include` / `store` / `metadata` / `truncation` / `reasoning` 等一律原样保留——
    * 它们在 chat 形状里没有位置，翻译一圈就丢（同 cache_control 的问题）。
    */
@@ -104,6 +129,14 @@ export const openaiResponsesAdaptor: Adaptor = {
     const body: Record<string, any> = { ...((inbound.body ?? {}) as Record<string, any>), model: ctx.upstreamModel };
     delete body.previous_response_id;
     delete body.background;
+    // 无状态链路上解析不了的引用项（见 stripReferenceOnlyItems）。客户端显式 store:true 时不碰。
+    if (body.store !== true) {
+      const { input, removed } = stripReferenceOnlyItems(body.input);
+      if (removed) {
+        body.input = input;
+        console.log(`[passthrough] 已剔除 ${removed} 个只带引用的输入项（上游不留档，转过去必然 404）`);
+      }
+    }
     if (req.stream) body.stream = true;
     else delete body.stream;
 

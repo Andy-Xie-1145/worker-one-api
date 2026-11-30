@@ -19,7 +19,7 @@ import {
 import { recordRelayEvents, type RelayEvent } from '../lib/health';
 import { alertRouteGap } from '../lib/route-alert';
 import { getAdaptor } from '../relay';
-import { type AdaptorContext, type ChatRequest, type RelayMode, type InboundRawBody, INBOUND_RAW, newStreamState } from '../relay/adaptor';
+import { type AdaptorContext, type ChatRequest, type RelayMode, type InboundRawBody, type StreamState, INBOUND_RAW, newStreamState } from '../relay/adaptor';
 import { readSSE, sseChunk, SSE_DONE, SSE_HEADERS, type SSEEvent } from '../relay/sse';
 import { estimateUsage } from '../relay/openai';
 import { DECISIONS_PATH, SYSTEMONE_PATH, decisionsPromptPayload, decisionsSupport, estimateDecisionsUsage } from '../relay/decisions';
@@ -783,6 +783,7 @@ export function upstreamFailureMessage(failure: { stage: AttemptStage; status: n
   if (failure.stage === 'build') return `Channel misconfiguration on ${ch} (gateway-side config error): ${raw || 'invalid channel config'}`;
   if (failure.stage === 'network') return `Upstream unreachable (network failure, not a gateway fault) on ${ch}: ${raw || 'fetch failed'}`;
   if (failure.stage === 'body') return `Upstream response unreadable (not a gateway fault): ${ch} returned a body that could not be read: ${raw || 'empty or truncated body'}`;
+  if (failure.stage === 'stream') return `Upstream failure, not a gateway fault: ${ch} reported a failure inside an HTTP 200 response before producing any output${said}`;
   if (failure.status >= 500 || failure.status === 408 || failure.status === 429) {
     return `Upstream failure, not a gateway fault: ${ch} returned HTTP ${failure.status}${said}`;
   }
@@ -859,8 +860,11 @@ type AttemptResult =
   | { kind: 'ok'; response: Response }
   | { kind: 'error'; status: number; body: unknown; stage: AttemptStage; errorText: string };
 
-/** 一次尝试失败在哪一步：渠道/网关配置、连不上、响应体读不回来、还是上游有响应但报了错。 */
-export type AttemptStage = 'build' | 'network' | 'body' | 'upstream';
+/**
+ * 一次尝试失败在哪一步：渠道/网关配置、连不上、响应体读不回来、上游有响应但报了错，
+ * 还是上游回 200 却在响应里报失败（stream：流内失败，或 200 的 body 里带 error）。
+ */
+export type AttemptStage = 'build' | 'network' | 'body' | 'upstream' | 'stream';
 
 async function attemptUpstream(c: any, args: AttemptArgs): Promise<AttemptResult> {
   const { channel, body, requestedModel, servedModel, mode, path, token, user, options, reservation, started, protocol, requestId } = args;
@@ -992,6 +996,14 @@ async function attemptUpstream(c: any, args: AttemptArgs): Promise<AttemptResult
     } finally {
       if (bodyTimer !== undefined) clearTimeout(bodyTimer);
     }
+    /*
+     * 上游 HTTP 200 却在响应体里报失败（有的后端把错误塞进 200 的 body）：这是上游失败，
+     * 不能把一个空壳当成成功交给客户端——按流内失败同一口径处理。
+     */
+    const inband = json?.error && typeof json.error === 'object' ? json.error : json?.status === 'failed' ? { message: 'Upstream returned status=failed without error details' } : null;
+    if (inband) {
+      return { kind: 'error', status: inbandFailureStatus(inband), body: inbandErrorBody(inband), stage: 'stream', errorText: String(inband.message ?? '') };
+    }
     const { body: converted, usage } = adaptor.convertResponse(json, ctx);
     /*
      * 上游没报 usage 时的兜底。Decisions 走自己的估算：它的提示词在 state/
@@ -1026,7 +1038,17 @@ async function attemptUpstream(c: any, args: AttemptArgs): Promise<AttemptResult
     };
   }
 
-  return { kind: 'ok', response: streamResponse(c, upstream, adaptor, ctx, args) };
+  /*
+   * 流式：先把 200 的流预读到「开始产出」或「流内报失败」为止（见 primeStream）。
+   * 还没产出就失败的，当成一次上游失败交回重试循环——客户端拿到的是 HTTP 错误而不是
+   * 一个中途夭折的 200 流，换渠道/退款/记失败都走既有的路。
+   */
+  const idleMs = Math.max(1, Number(options.UpstreamBodyIdleTimeoutSec ?? 300)) * 1000;
+  const priming = await primeStream(upstream, adaptor, ctx, newStreamState(), idleMs, channel.name);
+  if (priming.kind === 'failed') {
+    return { kind: 'error', status: priming.status, body: priming.body, stage: 'stream', errorText: priming.errorText };
+  }
+  return { kind: 'ok', response: streamResponse(c, upstream, adaptor, ctx, args, priming) };
 }
 
 /**
@@ -1047,16 +1069,122 @@ function isTerminalChatChunk(chunk: any): boolean {
 }
 
 /**
+ * 上游没给状态码的失败（200 的流里报错 / 200 的响应体里带 error）该回什么 HTTP 状态。
+ *
+ * 按上游的错误类型、错误码和原话估「非流式时它会回的状态」。5xx 和 429 客户端与重试循环
+ * 都会重试，4xx 不会——所以只把**明确属于调用方**的错误归成 400，其余一律当上游故障（可重试）。
+ */
+export function inbandFailureStatus(err: any): number {
+  const s = `${err?.type ?? ''} ${err?.code ?? ''} ${err?.message ?? ''}`.toLowerCase();
+  if (/invalid|bad_request|context_length|not_found|unsupported|param|permission/.test(s)) return 400;
+  if (/rate.?limit|usage_limit|quota|slow_down|too_many/.test(s)) return 429;
+  return 503;
+}
+
+/** 上面那种失败回给重试循环的错误体：与 clientSafeErrorBody 读的形状一致（error.message/type/code）。 */
+function inbandErrorBody(err: any) {
+  return {
+    error: {
+      message: String(err?.message ?? 'Upstream reported a failure'),
+      type: typeof err?.type === 'string' && err.type ? err.type : 'upstream_error',
+      code: err?.code ?? null,
+    },
+  };
+}
+
+/** 中枢 chunk 里有没有「看得见的内容」增量（正文 / 推理文本 / 工具调用）。 */
+function hasStreamContent(chunk: any): boolean {
+  const d = chunk?.choices?.[0]?.delta;
+  return !!(
+    d && (
+      (typeof d.content === 'string' && d.content) ||
+      (typeof d.reasoning_content === 'string' && d.reasoning_content) ||
+      (Array.isArray(d.tool_calls) && d.tool_calls.length)
+    )
+  );
+}
+
+type StreamOut = { chunks: any[]; usage?: Usage; done?: boolean };
+
+/**
+ * 预读的结果：要么是可以直接回放给流式管线的产物，要么是一次可以当成「上游失败」处理的
+ * 流内失败（还没产出任何东西就报错）。
+ */
+type Priming =
+  | { kind: 'stream'; state: StreamState; idleMs: number; outs: StreamOut[]; iter: AsyncIterator<SSEEvent>; failure?: unknown }
+  | { kind: 'failed'; status: number; body: unknown; errorText: string };
+
+/**
+ * 上游回了 200 之后，先把它的流读到「开始产出」或「流内报失败」为止，再决定交给客户端什么。
+ *
+ * 为什么要有它（2026-12-01 线上事故）：Codex 后端过载时 HTTP 照样回 200，错误塞在流里的
+ * response.failed（code=server_is_overloaded）。流一旦以 200 交给客户端，状态码就再也改不了，
+ * 于是这种失败只能流内转述——客户端看到的是上游原文（分不清是谁的错），也不会重试；网关
+ * 自己的失败记录里一条都没有，还照常扣输入 token 的费（luna 3 个请求 2 个这样失败，
+ * relay_events 0 行；sol 10 分钟内 4 次、扣了 2.4 万额度的输入费）。
+ *
+ * 现在的口径：
+ *   - 还没开始产出就失败 → 当成上游失败（HTTP 503/429…），走既有的重试/换渠道/退款/记失败那条路；
+ *   - 已经开始产出（outputStarted / 出现内容增量）→ 立刻停止预读，照常流式转发，之后失败只能流内转述；
+ *   - 预读期间上游就断了/空闲超时 → 原样交给流式管线，按它原有的口径处理（stream_interrupted）。
+ *
+ * 预读不改变健康请求的首字节时间：以前客户端也是等第一个内容增量才收到东西。
+ */
+async function primeStream(
+  upstream: Response,
+  adaptor: ReturnType<typeof getAdaptor>,
+  ctx: AdaptorContext,
+  state: StreamState,
+  idleMs: number,
+  channelName: string,
+): Promise<Priming> {
+  const iter = readSSE(upstream.body!, { idleMs })[Symbol.asyncIterator]();
+  const outs: StreamOut[] = [];
+  try {
+    for (;;) {
+      const step = await iter.next();
+      if (step.done) return { kind: 'stream', state, idleMs, outs, iter };
+      const out = adaptor.convertStreamEvent(step.value, ctx, state);
+      outs.push(out);
+      const failed = out.chunks.find((ch: any) => ch?.error && typeof ch.error === 'object');
+      if (failed) {
+        // 上游的流不用再读了：显式归还，让 readSSE 的 finally 取消它。
+        try { await (iter as any).return?.(); } catch { /* 已关闭 */ }
+        const status = inbandFailureStatus(failed.error);
+        return {
+          kind: 'failed',
+          status,
+          body: inbandErrorBody(failed.error),
+          errorText: `Channel ${channelName} reported a failure inside an HTTP 200 response before any output (treated as HTTP ${status}): ${String(failed.error.message ?? '')}`,
+        };
+      }
+      if (out.done || out.outputStarted || out.chunks.some(isTerminalChatChunk) || out.chunks.some(hasStreamContent)) {
+        return { kind: 'stream', state, idleMs, outs, iter };
+      }
+    }
+  } catch (e) {
+    return { kind: 'stream', state, idleMs, outs, iter, failure: e };
+  }
+}
+
+/**
  * Pipes the upstream SSE through the adaptor's converter without buffering,
  * accumulating usage so billing can be settled once the stream ends.
+ *
+ * `primed`：primeStream 预读阶段的产物，先按顺序回放，再接着读上游。
  */
-function streamResponse(c: any, upstream: Response, adaptor: ReturnType<typeof getAdaptor>, ctx: AdaptorContext, args: AttemptArgs): Response {
+function streamResponse(c: any, upstream: Response, adaptor: ReturnType<typeof getAdaptor>, ctx: AdaptorContext, args: AttemptArgs, primed: Extract<Priming, { kind: 'stream' }>): Response {
   const { channel, body, requestedModel, token, user, options, reservation, started, protocol, requestId } = args;
 
   // 活跃面板：流已建立，正在逐事件转发上游 SSE。
   c.executionCtx?.waitUntil?.(updateInflight(c.env, requestId, { phase: 'stream' }));
   const encoder = new TextEncoder();
-  const state = newStreamState();
+  // 预读和流式转发必须共用同一个 state：转换器的累加器（文本、工具序号…）只能前进一次。
+  const state = primed.state;
+  /** 预读阶段已经转换过的产物，按顺序回放。 */
+  const replay = [...primed.outs];
+  /** 预读阶段上游就断了/空闲超时：回放完之后在管线原来的 try 里抛出，走原有的处理。 */
+  const pendingFailure = primed.failure;
   // Anthropic's stream is explicitly bracketed, so it needs its own state
   // across chunks; the OpenAI path just forwards what the adaptor produced.
   // 入站 Responses 同理：chat chunk 要翻成 response.* SSE 事件序列。
@@ -1086,8 +1214,8 @@ function streamResponse(c: any, upstream: Response, adaptor: ReturnType<typeof g
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
       // 流式空闲超时（默认 300s 无字节才判死，UpstreamBodyIdleTimeoutSec 可调）：
-      // 没有总时长上限——健康长流跑多久都行，网关绝不主动切。
-      const idleMs = Math.max(1, Number(options.UpstreamBodyIdleTimeoutSec ?? 300)) * 1000;
+      // 没有总时长上限——健康长流跑多久都行，网关绝不主动切。预读阶段用的是同一个值。
+      const idleMs = primed.idleMs;
       /*
        * 终止证据之后的收尾窗口（HPD sol/terra 的固定毛病，2026-11-14 生产实测）：
        * 它们发完内容后**不保证**补 `data: [DONE]`、也不保证干净关闭连接——有时直接
@@ -1148,7 +1276,8 @@ function streamResponse(c: any, upstream: Response, adaptor: ReturnType<typeof g
               : SSE_DONE;
         controller.enqueue(encoder.encode(tail));
       };
-      const iter = readSSE(upstream.body!, { idleMs })[Symbol.asyncIterator]();
+      // 接着用预读阶段的那个迭代器：上游的流只能有一个读者，再开一个会因为流已锁定而读不出来。
+      const iter = primed.iter;
       /*
        * 上游从不给 finish_reason 时由网关补齐（HPD sol/terra 的固定毛病，2026-11-15）：
        * 它们的 SSE 带工具参数、也带 [DONE]，但整条流里**一个 finish_reason 都没有**。
@@ -1197,15 +1326,56 @@ function streamResponse(c: any, upstream: Response, adaptor: ReturnType<typeof g
               : sseChunk(synthetic);
         controller.enqueue(encoder.encode(text));
       };
+      /**
+       * 上游在流里报的失败（HTTP 早已是 200，错误藏在流里；预读之后才发生的那些）。
+       * 状态码改不了，但两件事必须做：给客户端的 message 包上网关的壳子（错误码原样保留，
+       * 客户端按码做的判定不受影响），并记一条用户可见的失败——以前这种失败一条记录都不留。
+       * 一个请求只记一次。
+       */
+      let inbandFailure: { chunk: any } | null = null;
+      const shellInbandFailure = (chunk: any): any => {
+        const err = chunk?.error;
+        if (!err || typeof err !== 'object') return chunk;
+        if (inbandFailure) return inbandFailure.chunk;
+        const message = `Upstream reported failure in stream (not a gateway fault): channel "${channel.name}" — ${String(err.message ?? 'upstream error')}`;
+        const shelled = { ...chunk, error: { ...err, message } };
+        inbandFailure = { chunk: shelled };
+        if (options.HealthEventsEnabled !== false) {
+          c.executionCtx?.waitUntil?.(
+            recordRelayEvents(c.env, [{
+              stage: 'stream',
+              status: 200,
+              modelName: requestedModel,
+              upstreamModel: ctx.upstreamModel,
+              channelId: channel.id,
+              channelType: channel.type,
+              userId: user.id,
+              final: true,
+              elapsedMs: Date.now() - started,
+              errorCode: String(err.code ?? 'inband_upstream_error').slice(0, 64),
+              errorText: message,
+            }]),
+          );
+        }
+        return shelled;
+      };
       try {
         for (;;) {
-          const next = terminalSeen ? await Promise.race([iter.next(), graceP]) : await iter.next();
-          if (next === 'grace') break; // 收尾窗口用尽：上游不再说话，正常结束
-          const step = next as IteratorResult<SSEEvent>;
-          if (step.done) break; // 上游关闭连接：同样按正常结束（有无 [DONE] 都一样）
-          const out = adaptor.convertStreamEvent(step.value, ctx, state);
+          let out: StreamOut;
+          if (replay.length) {
+            // 预读阶段已经转换过的产物先回放（必须排空再读上游，否则上游一关连接它们就丢了）。
+            out = replay.shift()!;
+          } else {
+            if (pendingFailure !== undefined) throw pendingFailure;
+            const next = terminalSeen ? await Promise.race([iter.next(), graceP]) : await iter.next();
+            if (next === 'grace') break; // 收尾窗口用尽：上游不再说话，正常结束
+            const step = next as IteratorResult<SSEEvent>;
+            if (step.done) break; // 上游关闭连接：同样按正常结束（有无 [DONE] 都一样）
+            out = adaptor.convertStreamEvent(step.value, ctx, state);
+          }
           if (out.usage && (out.usage.prompt_tokens || out.usage.completion_tokens)) usage = out.usage;
-          for (const chunk of out.chunks) {
+          for (const produced of out.chunks) {
+            const chunk = shellInbandFailure(produced);
             if (chunk && typeof chunk === 'object') {
               lastChunk = chunk;
               if (chunk.usage && Array.isArray(chunk.choices) && chunk.choices.length === 0) sawUsageChunk = true;

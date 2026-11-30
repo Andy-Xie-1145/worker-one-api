@@ -667,8 +667,11 @@ api.get('/health/channels', requireAdmin, async (c) => {
     c.env.DB.prepare('SELECT * FROM channels ORDER BY priority DESC, id').all<ChannelRow>(),
     c.env.DB.prepare('SELECT channel_id, COUNT(*) AS n FROM logs WHERE type = 2 AND created_at >= ? GROUP BY channel_id')
       .bind(since).all<{ channel_id: number; n: number }>(),
-    c.env.DB.prepare('SELECT channel_id, COUNT(*) AS n, SUM(final) AS finals FROM relay_events WHERE created_at >= ? GROUP BY channel_id')
-      .bind(since).all<{ channel_id: number; n: number; finals: number }>(),
+    // inband：已经吐了内容才在流里失败的请求（stage='stream' 且 final=1，见 routes/relay.ts 的 shellInbandFailure）。
+    c.env.DB.prepare(`SELECT channel_id, COUNT(*) AS n, SUM(final) AS finals,
+        SUM(CASE WHEN final = 1 AND stage = 'stream' THEN 1 ELSE 0 END) AS inband
+      FROM relay_events WHERE created_at >= ? GROUP BY channel_id`)
+      .bind(since).all<{ channel_id: number; n: number; finals: number; inband: number | null }>(),
     c.env.DB.prepare('SELECT channel_id, elapsed_ms FROM logs WHERE type = 2 AND created_at >= ? AND elapsed_ms > 0 ORDER BY created_at DESC LIMIT 1000')
       .bind(since).all<{ channel_id: number; elapsed_ms: number }>(),
     c.env.DB.prepare(
@@ -689,11 +692,15 @@ api.get('/health/channels', requireAdmin, async (c) => {
   }
 
   const data = (channels.results ?? []).map((ch) => {
-    const good = okBy.get(ch.id) ?? 0;
+    const finals = errBy.get(ch.id)?.finals ?? 0;
+    /*
+     * 流内失败的请求同样落了一条用量日志（内容已经吐出去了，照常结算），但那不是成功：
+     * 从成功数里扣掉，避免同一个请求既算成功又算失败。
+     */
+    const good = Math.max(0, (okBy.get(ch.id) ?? 0) - Number(errBy.get(ch.id)?.inband ?? 0));
     const err = errBy.get(ch.id);
     const cool = cooling.get(ch.id);
     const { p50, p95 } = percentiles(msBy.get(ch.id) ?? []);
-    const finals = err?.finals ?? 0;
     const last = errAt.get(ch.id);
 
     return {

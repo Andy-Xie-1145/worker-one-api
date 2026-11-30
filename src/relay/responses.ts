@@ -208,7 +208,7 @@ export const openaiResponsesAdaptor: Adaptor = {
         if (item?.type === 'reasoning') {
           // 记下上游开的是哪一项：后面的推理增量带着这个真 ID 去开客户端那边的项。
           state.reasoningItemId = String(item.id ?? '');
-          return { chunks: [] };
+          return { chunks: [], outputStarted: true };
         }
         if (item?.type === 'function_call') {
           const itemId = String(item.id ?? '');
@@ -219,9 +219,11 @@ export const openaiResponsesAdaptor: Adaptor = {
           state.callByItem = { ...(state.callByItem ?? {}), [itemId]: index, [String(item.call_id ?? '')]: index };
           return {
             chunks: [chunk({ tool_calls: [{ index, id: String(item.call_id ?? itemId), type: 'function', function: { name: String(item.name ?? ''), arguments: '' } }] })],
+            outputStarted: true,
           };
         }
-        return { chunks: [] };
+        // 第一个输出项一开（正文消息等），上游就算开始产出了：哪怕之后才失败，状态码也改不了。
+        return { chunks: [], outputStarted: true };
       }
       case 'response.output_text.delta': {
         const delta = typeof json.delta === 'string' ? json.delta : '';

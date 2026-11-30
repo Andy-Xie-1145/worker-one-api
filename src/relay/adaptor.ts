@@ -123,12 +123,16 @@ export interface Adaptor {
   /**
    * Convert one upstream SSE event into zero or more OpenAI-format chunks.
    * Return usage when the event carries it.
+   *
+   * `outputStarted`：上游已经开始产出输出项（哪怕还没有增量）。中继把流交给客户端之前
+   * 会先预读（见 routes/relay.ts 的 primeStream）：预读期间发现流内失败就改成 HTTP 错误
+   * 返回；一旦 outputStarted，状态码就改不了了，只能流内转述。
    */
   convertStreamEvent(
     event: { event?: string; data: string },
     ctx: AdaptorContext,
     state: StreamState,
-  ): { chunks: any[]; usage?: Usage; done?: boolean };
+  ): { chunks: any[]; usage?: Usage; done?: boolean; outputStarted?: boolean };
 }
 
 export interface StreamState {

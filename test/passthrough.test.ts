@@ -49,6 +49,7 @@ function kvMock() {
     },
     put: async (k: string, v: unknown) => { map.set(k, typeof v === 'string' ? v : JSON.stringify(v)); },
     delete: async (k: string) => { map.delete(k); },
+    list: async () => ({ keys: [], list_complete: true }),
   };
 }
 
@@ -455,6 +456,171 @@ test('chat 入站的客户端看不到 Responses 专有字段（挂在符号键�
     const chunks = sseEvents(text).filter((c: any) => c.choices?.[0]);
     const stray = chunks.filter((c: any) => Object.keys(c.choices[0].delta ?? {}).length === 0 && !c.choices[0].finish_reason);
     assert.deepEqual(stray, [], 'chat 客户端不该看到多余的中枢 chunk');
+  } finally { mock.restore(); }
+});
+
+/*
+ * 流内失败（2026-12-01 线上事故）：Codex 后端过载时 HTTP 回 200，错误塞在流里的
+ * response.failed（code=server_is_overloaded）。以前网关把它原样透传：不包壳、不记失败、
+ * 照常扣输入 token 的费，客户端拿到的是 200 也无从重试（luna 3 个请求 2 个这样失败，
+ * relay_events 0 行；sol 10 分钟内 4 次、扣了 2.4 万额度的输入费）。
+ *
+ * 现在的口径：
+ *   1. 上游**开始产出之前**就在流里报失败 → 按上游失败处理：返回 HTTP 错误（过载 = 503、
+ *      限流 = 429），带网关的壳子，走既有的重试/换渠道/退款/记失败记录那条路；
+ *   2. 已经开始产出后才失败（状态码改不了）→ 流内给带壳的 response.failed，错误码原样保留，
+ *      并记一条 final=1 的失败事件；
+ *   3. 健康页把这种失败算作失败，不算成功。
+ */
+const sseEvent = (type: string, data: Record<string, unknown>) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
+const OVERLOADED = { code: 'server_is_overloaded', message: 'Our servers are currently overloaded. Please try again later.' };
+const FAILED_RESPONSE = { id: 'resp_f1', status: 'failed', output: [], error: OVERLOADED, usage: { input_tokens: 16, output_tokens: 0, total_tokens: 16 } };
+const DONE = 'data: [DONE]\n\n';
+const sseOk = (body: string) => new Response(body, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+
+/** 上游 HTTP 200、还没产出任何东西就在流里报失败。 */
+const earlyInbandFailure = (error = OVERLOADED) => sseOk(sseEvent('response.created', { response: { id: 'resp_f1' } }) + sseEvent('response.failed', { response: { ...FAILED_RESPONSE, error } }) + DONE);
+/** 上游 HTTP 200、已经吐了半句话才在流里报失败。 */
+const lateInbandFailure = () => sseOk(
+  sseEvent('response.created', { response: { id: 'resp_f1' } }) +
+  sseEvent('response.output_item.added', { output_index: 0, item: { id: 'msg_1', type: 'message', role: 'assistant', status: 'in_progress', content: [] } }) +
+  sseEvent('response.content_part.added', { item_id: 'msg_1', output_index: 0, content_index: 0, part: { type: 'output_text', text: '' } }) +
+  sseEvent('response.output_text.delta', { item_id: 'msg_1', output_index: 0, content_index: 0, delta: 'hel' }) +
+  sseEvent('response.failed', { response: { ...FAILED_RESPONSE, output: [{ id: 'msg_1', type: 'message', role: 'assistant', status: 'incomplete', content: [{ type: 'output_text', text: 'hel' }] }] } }) +
+  DONE,
+);
+/** 健康的流：两段文本增量后正常收尾。 */
+const healthyStream = () => sseOk(
+  sseEvent('response.created', { response: { id: 'resp_ok1' } }) +
+  sseEvent('response.output_item.added', { output_index: 0, item: { id: 'msg_1', type: 'message', role: 'assistant', status: 'in_progress', content: [] } }) +
+  sseEvent('response.content_part.added', { item_id: 'msg_1', output_index: 0, content_index: 0, part: { type: 'output_text', text: '' } }) +
+  sseEvent('response.output_text.delta', { item_id: 'msg_1', output_index: 0, content_index: 0, delta: 'hel' }) +
+  sseEvent('response.output_text.delta', { item_id: 'msg_1', output_index: 0, content_index: 0, delta: 'lo' }) +
+  sseEvent('response.output_item.done', { output_index: 0, item: { id: 'msg_1', type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'hello' }] } }) +
+  sseEvent('response.completed', { response: { id: 'resp_ok1', status: 'completed', output: [{ id: 'msg_1', type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'hello' }] }], usage: { input_tokens: 5, output_tokens: 2, total_tokens: 7 } } }) +
+  DONE,
+);
+
+/** 同 call()，但把网关挂在 waitUntil 上的后台任务收起来等它们跑完，落库之后才好断言。 */
+async function callAwaited(env: never, path: string, body: unknown) {
+  const pending: Promise<unknown>[] = [];
+  const res = await worker.fetch(
+    new Request('https://oneapi.test' + path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer sk-${'a'.repeat(48)}` },
+      body: JSON.stringify(body),
+    }),
+    env,
+    { waitUntil: (p: Promise<unknown>) => { pending.push(p); }, passThroughOnException: () => {} } as never,
+  );
+  const text = await res.text();
+  await Promise.allSettled(pending);
+  return { res, text };
+}
+const STREAM_ASK = { model: 'resp-model', input: 'hi', stream: true, store: false };
+const relayEvents = (db: DatabaseSync) => (db.prepare('SELECT stage, status, final, channel_id, error_code, error_text FROM relay_events ORDER BY id').all() as any[])
+  .map((r) => [r.stage, r.status, r.final, r.channel_id, r.error_code, String(r.error_text).slice(0, 70)]);
+const consumeLogs = (db: DatabaseSync) => (db.prepare('SELECT COUNT(*) AS n FROM logs WHERE type = 2').get() as any).n as number;
+
+test('流内失败（还没开始产出）：返回 HTTP 503 + 网关的壳子，记失败、不扣费', async () => {
+  const { env, db } = setup();
+  const mock = mockUpstream(() => earlyInbandFailure());
+  try {
+    const { res, text } = await callAwaited(env, '/v1/responses', STREAM_ASK);
+    assert.equal(res.status, 503, '过载必须是一个 HTTP 错误，客户端才会重试');
+    const err = JSON.parse(text).error;
+    assert.match(err.message, /^Upstream failure, not a gateway fault: channel "resp-ch" reported a failure inside an HTTP 200 response before producing any output\. Upstream said: /);
+    assert.ok(err.message.endsWith(OVERLOADED.message), '上游原话留在壳子里');
+    assert.equal(err.code, 'server_is_overloaded', '上游的错误码原样保留');
+    assert.equal(err.upstream.status, 503);
+    const attemptText = 'Channel resp-ch reported a failure inside an HTTP 200 response before any output (treated as HTTP 503): Our servers are currently overloaded. Please try again later.';
+    assert.deepEqual(relayEvents(db), [
+      ['stream', 503, 0, 4, '', attemptText.slice(0, 70)],
+      ['upstream', 503, 1, 0, 'all_channels_failed', OVERLOADED.message.slice(0, 70)],
+    ], '这次尝试和最终失败都要进失败记录');
+    assert.equal(consumeLogs(db), 0, '没产出任何东西的失败请求不该扣费');
+  } finally { mock.restore(); }
+});
+
+test('流内失败的类型决定 HTTP 状态：限流类是 429', async () => {
+  const { env } = setup();
+  const mock = mockUpstream(() => earlyInbandFailure({ code: 'rate_limit_exceeded', type: 'rate_limit_exceeded_error', message: 'The rate limit has been reached.' }));
+  try {
+    const { res, text } = await callAwaited(env, '/v1/responses', STREAM_ASK);
+    assert.equal(res.status, 429);
+    assert.equal(JSON.parse(text).error.code, 'rate_limit_exceeded');
+  } finally { mock.restore(); }
+});
+
+test('流内失败（已经吐了半句话）：状态码改不了，流内给带壳的 response.failed 并记一条失败', async () => {
+  const { env, db } = setup();
+  const mock = mockUpstream(lateInbandFailure);
+  try {
+    const { res, text } = await callAwaited(env, '/v1/responses', STREAM_ASK);
+    assert.equal(res.status, 200, '头早发出去了，改不了');
+    const events = sseEvents(text);
+    assert.equal(events.filter((e) => e.type === 'response.output_text.delta').map((e) => e.delta).join(''), 'hel', '失败前的内容照常送达');
+    const terminal = events.at(-1);
+    assert.equal(terminal.type, 'response.failed', '终结事件之后不该再有事件');
+    assert.equal(terminal.response.error.code, 'server_is_overloaded', '上游的错误码原样保留');
+    assert.ok(terminal.response.error.message.startsWith('Upstream reported failure in stream (not a gateway fault): channel "resp-ch" — '), '要包壳');
+    assert.ok(terminal.response.error.message.endsWith(OVERLOADED.message), '上游原话留在壳子里');
+    const shell = `Upstream reported failure in stream (not a gateway fault): channel "resp-ch" — ${OVERLOADED.message}`;
+    assert.deepEqual(relayEvents(db), [['stream', 200, 1, 4, 'server_is_overloaded', shell.slice(0, 70)]], '记一条用户可见的失败');
+  } finally { mock.restore(); }
+});
+
+test('健康的流不受预读影响：顺序不变、终结事件只有一个', async () => {
+  const { env, db } = setup();
+  const mock = mockUpstream(healthyStream);
+  try {
+    const { res, text } = await callAwaited(env, '/v1/responses', STREAM_ASK);
+    assert.equal(res.status, 200);
+    const events = sseEvents(text);
+    assert.deepEqual(events.slice(0, 2).map((e) => e.type), ['response.created', 'response.in_progress']);
+    assert.equal(events.filter((e) => e.type === 'response.output_text.delta').map((e) => e.delta).join(''), 'hello');
+    assert.equal(events.filter((e) => e.type === 'response.completed').length, 1);
+    assert.equal(events.at(-1).type, 'response.completed');
+    assert.equal(events.find((e) => e.type === 'response.completed').response.usage.input_tokens, 5);
+    assert.deepEqual(relayEvents(db), []);
+  } finally { mock.restore(); }
+});
+
+test('上游在预读期间就正常结束（空输出）：照常收尾', async () => {
+  const { env, db } = setup();
+  const mock = mockUpstream(() => sseOk(sseEvent('response.created', { response: { id: 'resp_e1' } }) + sseEvent('response.completed', { response: { id: 'resp_e1', status: 'completed', output: [], usage: { input_tokens: 3, output_tokens: 0, total_tokens: 3 } } }) + DONE));
+  try {
+    const { res, text } = await callAwaited(env, '/v1/responses', STREAM_ASK);
+    assert.equal(res.status, 200);
+    const events = sseEvents(text);
+    assert.equal(events.at(-1).type, 'response.completed');
+    assert.equal(events.at(-1).response.usage.input_tokens, 3);
+    assert.deepEqual(relayEvents(db), []);
+  } finally { mock.restore(); }
+});
+
+test('非流式：上游 200 却在响应体里报失败，同样返回 HTTP 错误', async () => {
+  const { env, db } = setup();
+  const mock = mockUpstream(() => new Response(JSON.stringify({ id: 'resp_f2', object: 'response', status: 'failed', output: [], error: OVERLOADED }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+  try {
+    const { res, text } = await callAwaited(env, '/v1/responses', { ...STREAM_ASK, stream: false });
+    assert.equal(res.status, 503);
+    const err = JSON.parse(text).error;
+    assert.equal(err.code, 'server_is_overloaded');
+    assert.match(err.message, /^Upstream failure, not a gateway fault: channel "resp-ch" /);
+    assert.equal(consumeLogs(db), 0);
+  } finally { mock.restore(); }
+});
+
+test('健康页把流内失败算作失败，而不是成功', async () => {
+  const { env } = setup();
+  const mock = mockUpstream(lateInbandFailure);
+  try {
+    await callAwaited(env, '/v1/responses', STREAM_ASK);
+    const res = await worker.fetch(new Request('https://oneapi.test/api/health/channels?window=5m', { headers: { Authorization: 'Bearer x' } }), env, { waitUntil: () => {}, passThroughOnException: () => {} } as never);
+    const json: any = await res.json();
+    const ch = json.data.channels.find((d: any) => d.id === 4);
+    assert.deepEqual([ch.requests, ch.successes, ch.failures, ch.success_rate], [1, 0, 1, 0], '失败请求也会落一条用量日志，不能被当成成功');
   } finally { mock.restore(); }
 });
 

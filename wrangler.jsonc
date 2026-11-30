@@ -5,6 +5,9 @@
   "compatibility_date": "2026-08-01",
   "compatibility_flags": ["nodejs_compat"],
   "observability": { "enabled": true },
+  // 显式写死 CPU 上限：不写会按部署当时的套餐取默认值并存进版本，升级套餐后不重新部署不生效
+  //（2026-11-30：免费版时期部署的 50 ms 上限导致约 21% 请求 exceededCpu）。
+  "limits": { "cpu_ms": 1000 },
   "vars": {
     // 管理员令牌：生产用 `wrangler secret put ADMIN_KEY` 配成加密 Secret（不要提交到仓库）；
     // 本地开发写 .dev.vars（已被 gitignore）。没有配置时管理面返回 503 而不是敞开。

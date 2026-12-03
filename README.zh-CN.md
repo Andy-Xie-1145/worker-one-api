@@ -17,7 +17,7 @@ D1 存储、KV 缓存、内置 SPA 与命令行管理，一把 `ADMIN_KEY` 代�
 
 - **Workers 原生，极低运维**——部署就是 `wrangler deploy`，之后没有任何要保活的东西。
   免费额度足够轻度个人使用（重度流量建议 Workers Paid 换 CPU 余量）。
-- **协议翻译矩阵**——任意入站协议 × 任意上游渠道类型：Anthropic SDK 的客户端可以落到
+- **协议翻译矩阵**——LLM 的 4 种入站协议 × 5 种上游渠道类型任意组合：Anthropic SDK 的客户端可以落到
   `openai-responses` 渠道上而毫无感知。入站：OpenAI Chat、OpenAI Responses、
   Anthropic Messages、Gemini，外加两个别家不中转的决策协议（TypeSafe System One、
   OpenAI Decisions）。流式与工具参数增量逐事件翻译。
@@ -47,7 +47,7 @@ D1 存储、KV 缓存、内置 SPA 与命令行管理，一把 `ADMIN_KEY` 代�
 | 渠道管控 | 渠道标签 + 令牌级白/黑名单 ACL | 用户分组 × 分组倍率 |
 | 定价表示 | 按桶直标 USD / 百万 tokens；分档/时段用普通算术 | 模型倍率 × 补全倍率 × 分组倍率 |
 | 余额完整性 | 每笔变动都是账本条目；每日自检 + `reconcile` 对账 | quota 字段原地增减 |
-| 协议覆盖 | 6 种入站 × 7 种渠道任意组合，含两个决策协议 | 固定几种入站，无决策协议 |
+| 协议覆盖 | LLM：4 种入站（Chat / Responses / Messages / Gemini）× 5 种渠道（前四种 + Azure）任意组合；另有 Decision Model：2 种入站（Decisions / System One）× 2 种渠道 | 固定几种入站，无决策协议 |
 | 客户端可见的错误 | 网关写的壳子：谁的锅 + 渠道 + 上游原话 | 原样透传 |
 | 长流 | 上游缺 `finish_reason` 时网关合成；无总时长上限 | 原样透传 |
 

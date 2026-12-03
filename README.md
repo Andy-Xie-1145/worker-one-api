@@ -19,9 +19,10 @@ API keys from every platform into one endpoint your clients never have to change
 - **Runs on Workers, managed from your phone if you like** — deploy is
   `wrangler deploy`; there is nothing else to keep alive. The free tier covers
   light personal use (heavy traffic wants Workers Paid for CPU headroom).
-- **Protocol translation matrix** — any inbound protocol × any upstream channel
-  type: an Anthropic SDK client can land on an `openai-responses` channel and
-  never know. Inbound: OpenAI Chat, OpenAI Responses, Anthropic Messages, Gemini,
+- **Protocol translation matrix** — any of the 4 LLM inbound protocols × any of
+  the 5 LLM channel types: an Anthropic SDK client can land on an
+  `openai-responses` channel and never know. Inbound: OpenAI Chat, OpenAI
+  Responses, Anthropic Messages, Gemini,
   plus two decision protocols (TypeSafe System One, OpenAI Decisions) nobody
   else relays. Streaming and incremental tool-call arguments are translated
   event by event.
@@ -60,7 +61,7 @@ complexity a single-operator gateway never needed:
 | Channel access control | channel tags + per-token whitelist/blacklist ACL | user groups × group ratio |
 | Price representation | direct USD / 1M-token rates per bucket; tiers & time windows via plain arithmetic | model ratio × completion ratio × group ratio |
 | Balance integrity | every change is a ledger entry; daily self-check + `reconcile` | quota columns updated in place |
-| Protocol coverage | 6 inbound protocols × 7 channel types, any-to-any, incl. two decision protocols | fixed inbound set, no decision protocols |
+| Protocol coverage | LLM: 4 inbound protocols (Chat / Responses / Messages / Gemini) × 5 channel types (those four + Azure), any-to-any; plus Decision Model: 2 inbound (Decisions / System One) × 2 channel types | fixed inbound set, no decision protocols |
 | Client-facing errors | gateway-written shell: whose fault + channel + upstream's original words | pass-through |
 | Long streams | `finish_reason` synthesized when the upstream omits it; no total-duration cap | pass-through |
 

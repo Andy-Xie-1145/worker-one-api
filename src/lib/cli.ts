@@ -2,7 +2,7 @@ import type { Env, TokenRow, ChannelRow } from '../types';
 import { getOptions, setOptions, DEFAULT_OPTIONS } from './options';
 import { ensureOwner, invalidateTokenCache } from './auth';
 import { applyCredit, reconcile } from './ledger';
-import { rebuildAbilities, deleteAbilities, listModels, resolveTestModel, parseConfig, parseTokenAcl } from './channel';
+import { rebuildAbilities, deleteAbilities, listModels, resolveTestModel, parseConfig, parseTokenAcl, validateChannelConfig } from './channel';
 import { buildProbeRequest } from './channel-probe';
 import { getHeartbeat, runWatchdog } from './watchdog';
 import { randomKey } from './crypto';
@@ -321,6 +321,11 @@ async function channelCmd(env: Env, args: string[]): Promise<CliResult> {
         const value = norm(raw2);
         if (value === null || (typeof value === 'number' && !Number.isFinite(value))) {
           return { ok: false, output: `字段 ${field} 的值 "${raw2}" 非法` };
+        }
+        // 额外配置里按结构读取的键（service_tier）配了就必须合法，与后台保存同一道关。
+        if (field === 'config') {
+          const err = validateChannelConfig(String(value));
+          if (err) return { ok: false, output: `config 非法：${err}` };
         }
         sets.push(`${field} = ?`);
         binds.push(value);
@@ -839,6 +844,13 @@ function helpText(command?: string): string {
     '    organization          OpenAI-Organization 头',
     '    base_url              出站 base_url 覆盖（个别渠道入口/出站两套地址时用）',
     '    no_stream_options     true = 流式请求不追加 stream_options.include_usage',
+    '    service_tier          按模型配置服务档位（OpenAI fast / ultrafast、Gemini flex / priority…）。',
+    '                          没列的模型一个档位都不支持：不注入，调用方指定了回 400。',
+    '                          {"gpt-6.1-sol":{"tiers":["fast","ultrafast"],"default":"fast"},',
+    '                           "gpt-6-astra":{"tiers":["ultrafast"],"default":"ultrafast","force":true}}',
+    '                          tiers=允许的档位；default=调用方没指定时注入的；',
+    '                          force=只认 default，调用方指定的必须与它相同。写个字符串 = 单档位并设为默认',
+    '                          计费表达式里用变量 service_tier（上游实际服务的档位）',
     '    例：channel set 3 config=\'{"api_version":"2024-10-01","extra_headers":{"x-title":"claude-code"}}\'',
     '',
     '  ※ 决策接口（Decision API / System One 是两种方言，网关自动翻译）：',

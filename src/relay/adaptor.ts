@@ -92,6 +92,11 @@ export interface AdaptorContext {
   decisionsFrom?: import('./decisions-translate').DecisionsDialect;
   decisionsTo?: import('./decisions-translate').DecisionsDialect;
   decisionsKeys?: string[] | null;
+  /**
+   * 这个请求发往上游的 service_tier，已是该渠道方言里的写法（见 relay/service-tier.ts）；
+   * 空 = 不带档位。由 relay 在**每次尝试前**填——同一次请求换渠道时档位可能不同。
+   */
+  serviceTier?: string;
 }
 
 export interface Adaptor {
@@ -118,11 +123,15 @@ export interface Adaptor {
    * 中枢表示不了的东西。
    */
   passthrough?(inbound: InboundRawBody, req: ChatRequest, ctx: AdaptorContext): BuiltRequest | null;
-  /** Convert a non-streaming upstream response into OpenAI shape. */
-  convertResponse(json: any, ctx: AdaptorContext): { body: any; usage: Usage };
+  /**
+   * Convert a non-streaming upstream response into OpenAI shape.
+   * `serviceTier` = 上游报告的**实际**服务档位（和请求的可能不同：Fast 被降级时回 default）；没报告就不带。
+   */
+  convertResponse(json: any, ctx: AdaptorContext): { body: any; usage: Usage; serviceTier?: string };
   /**
    * Convert one upstream SSE event into zero or more OpenAI-format chunks.
-   * Return usage when the event carries it.
+   * Return usage when the event carries it, and `serviceTier` when the event says
+   * which tier actually served the request.
    *
    * `outputStarted`：上游已经开始产出输出项（哪怕还没有增量）。中继把流交给客户端之前
    * 会先预读（见 routes/relay.ts 的 primeStream）：预读期间发现流内失败就改成 HTTP 错误
@@ -132,7 +141,7 @@ export interface Adaptor {
     event: { event?: string; data: string },
     ctx: AdaptorContext,
     state: StreamState,
-  ): { chunks: any[]; usage?: Usage; done?: boolean; outputStarted?: boolean };
+  ): { chunks: any[]; usage?: Usage; done?: boolean; outputStarted?: boolean; serviceTier?: string };
 }
 
 export interface StreamState {

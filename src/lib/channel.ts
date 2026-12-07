@@ -3,6 +3,7 @@ import { getCooling } from './cooldown';
 import { getDenied403, UNKNOWN_COLO, type Deny403Entry } from './deny403';
 import type { PriceSpec } from './pricing/llm';
 import { componentOf, type AliasIndex } from './alias';
+import { validateServiceTierConfig } from '../relay/service-tier';
 
 export function csv(value: string): string[] {
   return (value ?? '')
@@ -302,6 +303,24 @@ export function parseConfig(channel: ChannelRow): Record<string, any> {
   } catch {
     return {};
   }
+}
+
+/**
+ * 保存渠道时校验额外配置（`channels.config`）里网关按结构读取的键，目前只有 service_tier。
+ *
+ * 只做「配了就必须合法」：不是 JSON、没配这个键一律放行——其余键历来不校验，请求期由
+ * parseConfig 兜底。返回 null = 合法，否则是给管理员看的原因。
+ */
+export function validateChannelConfig(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  let parsed: any;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  const r = validateServiceTierConfig(parsed?.service_tier);
+  return r.ok ? null : r.error;
 }
 
 /** Distinct model names across all enabled channels. */

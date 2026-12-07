@@ -166,12 +166,42 @@ once per request (pinned to the reservation, reused at settlement):
 { "in": "4 * (context > 272k ? 2 : 1)" }                                  // tiered
 { "in": "0.3 * (hour('Asia/Shanghai') >= 1 && hour('Asia/Shanghai') < 5 ? 0.5 : 1)" }
 { "out": "has(header('anthropic-beta'), 'fast-mode') ? 30 : 20" }
+{ "in": "service_tier == 'ultrafast' ? 60 : 1.32" }                        // service tier
 ```
 
-Variables: `context`/`len`, `n`; probes: `param()`, `header()`; functions:
+Variables: `context`/`len`, `n`, `service_tier`; probes: `param()`, `header()`; functions:
 `min max abs ceil floor tier hour minute weekday day month`; operators:
 `+ - * / %`, comparisons, `&& || !`, ternary, `k`/`m` suffixes. Invalid
 expressions are rejected at save time.
+
+**Service tiers (`service_tier`)**: the same model can be called on different
+tiers — OpenAI's `fast` (formerly `priority`) / `ultrafast`, Gemini's `flex` /
+`priority`. Which tiers a model supports is declared per **channel + model** in
+the channel's extra config (`channels.config`). **A model that isn't listed
+supports none**: nothing is injected, and a caller that asks for one gets `400`.
+
+```jsonc
+"service_tier": {
+  "gpt-6.1-sol":      { "tiers": ["default", "fast", "ultrafast"], "default": "fast" },
+  "gpt-6-astra":      { "tiers": ["ultrafast"], "default": "ultrafast", "force": true },
+  "gemini-3.8-flash": "flex"        // a string = { "tiers": ["flex"], "default": "flex" }
+}
+```
+
+- `tiers` are the allowed tiers; `default` is injected when the caller doesn't
+  ask; `force` pins the model to `default` and rejects any other request. A
+  channel that won't serve the requested tier is skipped in favour of the next
+  one; `400` only when none will.
+- The gateway translates each vendor's spelling: Anthropic only accepts
+  `auto` / `standard_only`, Gemini's standard tier is an absent field, and
+  OpenAI's `fast` / `ultrafast` also send the `OpenAI-Service-Tier` header.
+- The `service_tier` pricing variable is the tier that **actually served** the
+  request: a `ultrafast` request downgraded to `default` is billed by the
+  upstream at the standard rate, and so is it here; only when the upstream
+  reports nothing does it fall back to the tier that was sent. OpenAI's
+  `priority` is normalised to `fast`. In the usage log's `billing_meta`,
+  `service_tier` is what billing used and `requested_service_tier` is what was
+  sent.
 
 ## Routing & fault tolerance
 

@@ -2,6 +2,7 @@ import { type Adaptor, type AdaptorContext, type ChatRequest, type StreamState, 
 import type { Usage } from '../lib/billing';
 import { estimateTokens } from './sse';
 import { buildDecisionsRequest, convertDecisionsResponse, normalizeDecisionsUsage } from './decisions';
+import { openAiServiceTierHeader, reportedServiceTier } from './service-tier';
 
 /**
  * Generic OpenAI-compatible adaptor. Covers OpenAI itself plus every vendor
@@ -33,6 +34,10 @@ export const openaiAdaptor: Adaptor = {
     if (ctx.config.extra_headers && typeof ctx.config.extra_headers === 'object') {
       Object.assign(headers, ctx.config.extra_headers);
     }
+    // OpenAI 的 fast / ultrafast 同时带 OpenAI-Service-Tier（官方：可选，带了必须与请求体一致）。
+    // 放在 extra_headers 之后：两头必须一致，不能被渠道里的自定义头改歪。
+    const tierHeader = openAiServiceTierHeader(ctx.serviceTier);
+    if (tierHeader) headers['OpenAI-Service-Tier'] = tierHeader;
     // Decisions 不在 /v1 下，请求体也不是 chat 形状——整条构造让给 decisions.ts。
     if (ctx.mode === 'decisions') return buildDecisionsRequest(req, ctx, base, headers);
     return { url: joinURL(base, `${apiPrefix(base, ctx)}${ctx.path}`), headers, body: JSON.stringify(body) };
@@ -49,7 +54,8 @@ export const openaiAdaptor: Adaptor = {
     const usage: Usage = normalizeUsage(json?.usage);
     if (json && typeof json === 'object' && json.model) json.model = ctx.requestedModel;
     canonicalizePromptDetails(json, usage);
-    return { body: json, usage };
+    const served = reportedServiceTier(ctx?.channel?.type, pickServiceTier(json));
+    return { body: json, usage, ...(served ? { serviceTier: served } : {}) };
   },
 
   convertStreamEvent(event, ctx, state: StreamState) {
@@ -72,9 +78,15 @@ export const openaiAdaptor: Adaptor = {
     }
     // A usage-only final chunk (empty choices) is still forwarded: clients that
     // asked for include_usage expect it, and those that did not ignore it.
-    return { chunks: [json], usage };
+    const served = reportedServiceTier(ctx?.channel?.type, pickServiceTier(json));
+    return { chunks: [json], usage, ...(served ? { serviceTier: served } : {}) };
   },
 };
+
+/** 响应里的 `service_tier`（顶层）：上游用它报告**实际**服务这个请求的档位。 */
+function pickServiceTier(json: any): string | undefined {
+  return typeof json?.service_tier === 'string' && json.service_tier ? json.service_tier : undefined;
+}
 
 /**
  * 把计费公式的三个字段钉进 prompt_tokens_details（cached_tokens / cache_write_tokens）。

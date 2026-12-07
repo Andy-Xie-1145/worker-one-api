@@ -146,11 +146,34 @@ fresh = prompt − 缓存读 − 写5m − 写1h                # 500000 quota =
 { "in": "4 * (context > 272k ? 2 : 1)" }                                  // 分档
 { "in": "0.3 * (hour('Asia/Shanghai') >= 1 && hour('Asia/Shanghai') < 5 ? 0.5 : 1)" }
 { "out": "has(header('anthropic-beta'), 'fast-mode') ? 30 : 20" }
+{ "in": "service_tier == 'ultrafast' ? 60 : 1.32" }                        // 服务档位
 ```
 
-变量：`context`/`len`、`n`；探针：`param()`、`header()`；函数：`min max abs ceil floor
+变量：`context`/`len`、`n`、`service_tier`；探针：`param()`、`header()`；函数：`min max abs ceil floor
 tier hour minute weekday day month`；运算符：`+ - * / %`、比较、`&& || !`、三目、
 `k`/`m` 后缀。非法表达式保存时直接拒绝。
+
+**服务档位（service_tier）**：同一个模型可以按不同档位调用——OpenAI 的 `fast`（旧名
+`priority`）/ `ultrafast`、Gemini 的 `flex` / `priority`。按「渠道 + 模型」在渠道额外配置
+（`channels.config`）里声明允许哪些档位，**没列的模型一个都不支持**：不注入，调用方指定了
+直接 `400`。
+
+```jsonc
+"service_tier": {
+  "gpt-6.1-sol":      { "tiers": ["default", "fast", "ultrafast"], "default": "fast" },
+  "gpt-6-astra":      { "tiers": ["ultrafast"], "default": "ultrafast", "force": true },
+  "gemini-3.8-flash": "flex"        // 字符串 = { "tiers": ["flex"], "default": "flex" }
+}
+```
+
+- `tiers` 允许的档位；`default` 调用方没指定时自动注入的；`force` 只用 `default`，
+  调用方指定的必须与它相同。调用方要的档位这条渠道不给就换下一条渠道，全都不给才 `400`。
+- 各家写法由网关翻译：Anthropic 只认 `auto` / `standard_only`，Gemini 的标准档是不传字段；
+  OpenAI 的 `fast` / `ultrafast` 同时带 `OpenAI-Service-Tier` 请求头。
+- 计费变量 `service_tier` 取上游**实际服务**的档位：请求 `ultrafast` 被降级成 `default`，
+  上游按标准价收，这里也按标准价记；上游没报告才按发出去的档位。OpenAI 方言的 `priority`
+  归一成 `fast`。用量日志的 `billing_meta` 里 `service_tier` 是计费依据，
+  `requested_service_tier` 是发出去的档位。
 
 ## 路由与容错
 

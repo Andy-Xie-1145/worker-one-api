@@ -14,8 +14,11 @@
  *   "in":  "0.3 * (hour('Asia/Shanghai') >= 1 && hour('Asia/Shanghai') < 5 ? 0.5 : 1)"
  *                                                  // DeepSeek 谷时
  *   "out": "has(header('anthropic-beta'), 'fast-mode') ? 30 : 20"
+ *   "in":  "service_tier == 'ultrafast' ? 60 : 10"   // OpenAI Ultrafast 档
  *
- * 变量只有 `context`（别名 `len`，完整输入 token 数）与 `n`（请求级数量，默认 1）；
+ * 变量只有 `context`（别名 `len`，完整输入 token 数）、`n`（请求级数量，默认 1）与
+ * `service_tier`（上游**实际**服务这次请求的档位，如 OpenAI 的 fast / ultrafast、
+ * Gemini 的 flex；没走任何档位时为 null）；
  * 请求探针 `param(path)` / `header(key)` 读取本次请求，缺失时为 null
  * （`==` 比较为 false、`has(null, ·)` 为 false，算术作用于 null 才报错）。
  * 语义要点：每字段一条独立的费率表达式，表达式里没有 token 数变量——
@@ -33,6 +36,11 @@ export interface RateParams {
   context: number;
   /** 请求级数量参数（图像张数等），默认 1。 */
   n: number;
+  /**
+   * 上游实际服务这次请求的档位（OpenAI fast / ultrafast、Gemini flex / priority…）；
+   * 没走任何档位、或上游没报告且网关也没指定时为 null。
+   */
+  service_tier?: string | null;
 }
 
 /** 请求探针：从本次 HTTP 请求里取值；取不到返回 null。 */
@@ -71,7 +79,7 @@ export interface Program {
   ast: Node;
 }
 
-const VARIABLES = new Set(['context', 'len', 'n']);
+const VARIABLES = new Set(['context', 'len', 'n', 'service_tier']);
 const FUNCTIONS = new Set([
   'min', 'max', 'abs', 'ceil', 'floor', 'tier',
   'param', 'header', 'has',
@@ -343,7 +351,10 @@ function evalNode(node: Node, ctx: Ctx): Value {
     case 'var': {
       // `len` 是 `context` 的别名（v1 沿用下来的书写习惯）。
       if (node.name === 'len') return ctx.params.context;
-      return ctx.params[node.name as keyof RateParams];
+      // 没走任何档位时 service_tier 是 null：`service_tier == 'flex'` 为 false，表达式不必特判。
+      if (node.name === 'service_tier') return ctx.params.service_tier ?? null;
+      const v = ctx.params[node.name as keyof RateParams];
+      return v === undefined ? null : v;
     }
     case 'un': {
       const v = evalNode(node.arg, ctx);

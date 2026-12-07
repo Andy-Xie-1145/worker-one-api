@@ -1,8 +1,15 @@
 import { type Adaptor, type AdaptorContext, type BuiltRequest, type ChatRequest, type InboundRawBody, type StreamState, joinURL } from './adaptor';
 import type { Usage } from '../lib/billing';
+import { reportedServiceTier } from './service-tier';
 
 const DEFAULT_VERSION = '2023-06-01';
 const DEFAULT_MAX_TOKENS = 4096;
+
+/** Anthropic 在 usage.service_tier 里报告实际服务这个请求的档位（standard / priority / batch）。 */
+const servedTierOf = (ctx: AdaptorContext, u: any): { serviceTier?: string } => {
+  const served = reportedServiceTier(ctx?.channel?.type, typeof u?.service_tier === 'string' && u.service_tier ? u.service_tier : undefined);
+  return served ? { serviceTier: served } : {};
+};
 
 /**
  * Anthropic usage → 我们的 OpenAI 式 Usage。
@@ -153,6 +160,8 @@ export const anthropicAdaptor: Adaptor = {
      * 客户端的 cache_control 原样透传，网关不替它改断点。
      */
     if (!ctx.config.no_auto_cache) autoMarkCache(body);
+    // 服务档位：Anthropic 请求里只能写 auto / standard_only（中继已换算，见 relay/service-tier.ts）。
+    if (ctx.serviceTier) body.service_tier = ctx.serviceTier;
 
     return {
       url: joinURL(base, 'v1/messages'),
@@ -237,6 +246,7 @@ export const anthropicAdaptor: Adaptor = {
         usage: bodyUsage,
       },
       usage,
+      ...servedTierOf(ctx, json?.usage),
     };
   },
 
@@ -257,7 +267,7 @@ export const anthropicAdaptor: Adaptor = {
         state.cacheReadTokens = usage.cached_tokens ?? 0;
         state.cacheWrite5mTokens = usage.cache_write_5m_tokens ?? 0;
         state.cacheWrite1hTokens = usage.cache_write_1h_tokens ?? 0;
-        return { chunks: [{ ...base, choices: [{ index: 0, delta: { role: 'assistant', content: '' }, finish_reason: null }] }] };
+        return { chunks: [{ ...base, choices: [{ index: 0, delta: { role: 'assistant', content: '' }, finish_reason: null }] }], ...servedTierOf(ctx, json.message?.usage) };
       }
       case 'content_block_start': {
         const block = json.content_block;

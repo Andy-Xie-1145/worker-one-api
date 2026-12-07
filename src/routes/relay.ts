@@ -42,6 +42,7 @@ import {
   newAnthropicEncoder,
   anthropicError,
 } from '../relay/anthropic-inbound';
+import { decideServiceTier, parseServiceTierRules, reportedServiceTier, toUpstreamServiceTier, type TierDecision } from '../relay/service-tier';
 
 const relay = new Hono<{ Bindings: Env; Variables: Vars }>();
 
@@ -50,6 +51,23 @@ const relay = new Hono<{ Bindings: Env; Variables: Vars }>();
 
 function errorBody(message: string, type = 'one_api_error', code?: string) {
   return { error: { message, type, code: code ?? null } };
+}
+
+/**
+ * 调用方在请求体里指定的服务档位（`service_tier`；Gemini REST 也接受驼峰 `serviceTier`）。
+ * 空 = 没指定；'invalid' = 类型不对（不是字符串），由调用处回 400。
+ */
+function readCallerServiceTier(raw: any): string | undefined | 'invalid' {
+  const v = raw?.service_tier ?? raw?.serviceTier;
+  if (v === undefined || v === null || v === '') return undefined;
+  return typeof v === 'string' ? v.trim() || undefined : 'invalid';
+}
+
+/** Gemini 在响应头 `x-gemini-service-tier` 里报告实际服务的档位（它的响应体里没有这个信息）。 */
+function headerServiceTier(upstream: Response, ctx: AdaptorContext): string | undefined {
+  if (ctx.channel.type !== 'gemini') return undefined;
+  const served = upstream.headers.get('x-gemini-service-tier');
+  return served ? reportedServiceTier(ctx.channel.type, served) : undefined;
 }
 
 /**
@@ -259,13 +277,13 @@ async function handleRelay(
   via?: { urlModel?: string; forceStream?: boolean; dialect?: 'systemone' | 'openai' },
 ): Promise<Response> {
   const started = Date.now();
-  const fail = (message: string, type: string, status: number) => {
+  const fail = (message: string, type: string, status: number, code?: string) => {
     if (protocol === 'anthropic') return c.json(anthropicError(message, type), status);
     if (protocol === 'gemini') {
       const statusText = status === 400 ? 'INVALID_ARGUMENT' : status === 401 ? 'UNAUTHENTICATED' : status === 403 ? 'PERMISSION_DENIED' : status === 404 ? 'NOT_FOUND' : status === 503 ? 'UNAVAILABLE' : 'INTERNAL';
       return c.json({ error: { code: status, message, status: statusText } }, status);
     }
-    return c.json(errorBody(message, type), status);
+    return c.json(errorBody(message, type, code), status);
   };
 
   // Anthropic clients authenticate with x-api-key; OpenAI ones with Authorization;
@@ -301,6 +319,14 @@ async function handleRelay(
   if (via?.forceStream) body.stream = true;
   // 符号键：不参与序列化，也不会漏进发往上游的请求体。
   (body as any)[INBOUND_RAW] = { dialect: protocol, body: rawInbound } satisfies InboundRawBody;
+
+  /*
+   * service_tier（服务档位）：调用方可以在请求体里指定（四种 LLM 入站都认这个字段）。
+   * 这里只读出来并校验类型；「这个模型在这条渠道上允不允许」要等选完渠道才知道，
+   * 见下面的重试循环和 relay/service-tier.ts。
+   */
+  const callerServiceTier = mode === 'chat' ? readCallerServiceTier(rawInbound) : undefined;
+  if (callerServiceTier === 'invalid') return fail("Field 'service_tier' must be a non-empty string", 'invalid_request_error', 400);
 
   const requestedModel = String(body.model ?? '');
   if (!requestedModel) return fail("Missing 'model' field", 'invalid_request_error', 400);
@@ -385,6 +411,8 @@ async function handleRelay(
     trace?: { matchedTier?: string };
     reserveRef: string;
     settleRef: string;
+    /** 这次请求发往上游的档位（中继里的名字）；空 = 不带档位。费率按它求值，换渠道时它变了就重开预扣。 */
+    serviceTier?: string;
   };
   let reservation: Reservation | null = null;
   // 没有预扣就没有要退的；有了就用它自己的结算 ref 退，和 postConsume 抢同一个唯一键。
@@ -410,6 +438,8 @@ async function handleRelay(
   let lastError: { status: number; stage: AttemptStage; channelName: string; body: unknown } | null = null;
   /** 因查不到价/费率求值失败而跳过的渠道数——全部渠道都因此跳过时，最终错误要如实说。 */
   let pricingSkips = 0;
+  /** 因「不给调用方要的服务档位」而跳过的渠道及各自的理由——全部渠道都因此跳过时回 400。 */
+  const tierRefusals: Extract<TierDecision, { kind: 'refused' }>[] = [];
 
   /*
    * 403 软熔断的第三维度：机房（colo）。同一个渠道在不同机房面对的地区策略可以
@@ -569,6 +599,26 @@ async function handleRelay(
     tried.push(channel.id);
     // 别名解析出的成员：该渠道在 abilities 里实际拥有的名字（出站就用它）。
     const servedModel = selection.matchedModel ?? requestedModel;
+    const upstreamModel = mapModel(channel, servedModel);
+
+    /*
+     * 服务档位：这个模型在这条渠道上允许哪些档位，由渠道 config 声明（没配 = 都不支持）。
+     * 调用方要的档位这条渠道不给 → 换下一条渠道（同 pricing 跳过，不占 RetryTimes）；
+     * 所有渠道都不给才回 400——那是请求和渠道配置对不上，重试无济于事。
+     * 决策必须在算费率**之前**：费率表达式里的 `service_tier` 用的是这里定下来的档位。
+     */
+    const tier = decideServiceTier(
+      parseServiceTierRules(parseConfig(channel)),
+      [servedModel, upstreamModel, requestedModel],
+      callerServiceTier,
+      servedModel,
+      channel.type,
+      channel.name,
+    );
+    if (tier.kind === 'refused') {
+      tierRefusals.push(tier);
+      continue;
+    }
 
     /*
      * 计费身份 + 费率，在发出任何上游请求、动任何一分钱之前解析。
@@ -581,7 +631,6 @@ async function handleRelay(
      * 循环必然结束。`stage: 'pricing'` 的事件让「哪个模型没配价/哪条表达式坏了」
      * 直接落在健康页里，不用开 tail 蹲现场。
      */
-    const upstreamModel = mapModel(channel, servedModel);
     const identity = resolveBillableModel(requestedModel, upstreamModel, options, parseChannelPriceConfig(channel));
     if (!identity) {
       events.push({
@@ -601,7 +650,7 @@ async function handleRelay(
     }
     const ratesRes = resolveRates(
       identity.spec,
-      { context: estimatePromptTokens(body, mode), n: typeof body.n === 'number' ? body.n : 1 },
+      { context: estimatePromptTokens(body, mode), n: typeof body.n === 'number' ? body.n : 1, service_tier: tier.tier ?? null },
       probes,
     );
     if (!ratesRes.ok) {
@@ -624,9 +673,10 @@ async function handleRelay(
 
     /*
      * 建立或换签预扣。身份相同就**沿用已钉住的费率**（哪怕时间函数走到了另一档，
-     * 结算也必须和预扣同价）；身份变了才退旧开新。
+     * 结算也必须和预扣同价）；身份变了才退旧开新。服务档位同理算「身份」的一部分：
+     * 两条渠道模型和价格一样、默认档位不同时，沿用旧费率就把 flex 当标准价收了。
      */
-    if (!reservation || !sameBillingIdentity(reservation.identity, identity)) {
+    if (!reservation || !sameBillingIdentity(reservation.identity, identity) || reservation.serviceTier !== tier.tier) {
       await release();
       const amount = estimateCharge(ratesRes.rates, body, mode, options);
       const reserveRef = `pre:${token.id}:${crypto.randomUUID()}`;
@@ -643,12 +693,14 @@ async function handleRelay(
         trace: ratesRes.trace.matchedTier ? { matchedTier: ratesRes.trace.matchedTier } : undefined,
         reserveRef,
         settleRef,
+        serviceTier: tier.tier,
       };
     }
 
     const attemptStarted = Date.now();
     const result = await attemptUpstream(c, {
       channel, body, requestedModel, servedModel, mode, path, token, user, options, decisionsDialect, reservation, started, protocol, requestId,
+      serviceTier: tier.tier,
     });
     if (result.kind === 'ok') {
       // 成功即清掉退避计数，否则偶发限流会让这个渠道一直踩着上次的档位往上爬
@@ -743,6 +795,11 @@ async function handleRelay(
   // 整体失败退出（渠道全灭 / 全被定价关卡跳过）：请求没有变成流，直接销登记行。
   c.executionCtx?.waitUntil?.(deleteInflight(c.env, requestId));
 
+  // 一个上游请求都没发出去（全部渠道都不给调用方要的服务档位）：逐条说明哪个档位在哪条渠道上
+  // 不行；错误码取首选渠道的那条。这是调用方的请求与渠道配置对不上，不是渠道故障。
+  if (!lastError && tierRefusals.length) {
+    return fail([...new Set(tierRefusals.map((t) => t.message))].join('; '), 'invalid_request_error', 400, tierRefusals[0].code);
+  }
   // 一个上游请求都没发出去（全部渠道被定价关卡跳过）：如实告诉用户是价格没配，
   // 而不是「渠道全部失败」——前者去价格页补一行就能修，后者只会让人去查渠道。
   if (!lastError && pricingSkips > 0) {
@@ -842,11 +899,14 @@ interface AttemptArgs {
     trace?: { matchedTier?: string };
     reserveRef: string;
     settleRef: string;
+    serviceTier?: string;
   };
   started: number;
   protocol: Protocol;
   /** 活跃请求登记行的 request_id（inflight_requests），进入上游/流式阶段时更新它。 */
   requestId: string;
+  /** 这次尝试用的服务档位（中继里的名字）；空 = 不带档位。见 relay/service-tier.ts。 */
+  serviceTier?: string;
 }
 
 /*
@@ -877,6 +937,19 @@ async function attemptUpstream(c: any, args: AttemptArgs): Promise<AttemptResult
   const upstreamModel = mapModel(channel, servedModel);
   const config = parseConfig(channel);
   const ctx: AdaptorContext = { channel, upstreamModel, requestedModel, mode, path, config, inboundDialect: protocol };
+  /*
+   * 把这次要用的档位写进请求——换成这条渠道方言里的写法之后，中枢 body 和（直通用的）
+   * 客户端原始 body 都写：直通读原始 body，翻译读中枢 body（openai / azure 整段展开中枢，
+   * 其余 adaptor 取 ctx.serviceTier 自己放）。每次尝试都重新赋值：同一次请求换渠道后
+   * 档位可能不同，上一次写进去的不能带过去；换算结果为「不传」时要把调用方自带的删掉。
+   */
+  const nativeTier = args.serviceTier ? toUpstreamServiceTier(channel.type, args.serviceTier) : undefined;
+  for (const target of [body, (body as any)[INBOUND_RAW]?.body]) {
+    if (!target || typeof target !== 'object') continue;
+    if (nativeTier) target.service_tier = nativeTier;
+    else delete target.service_tier;
+  }
+  ctx.serviceTier = nativeTier;
   const adaptor = getAdaptor(channel.type);
 
   /*
@@ -1004,7 +1077,9 @@ async function attemptUpstream(c: any, args: AttemptArgs): Promise<AttemptResult
     if (inband) {
       return { kind: 'error', status: inbandFailureStatus(inband), body: inbandErrorBody(inband), stage: 'stream', errorText: String(inband.message ?? '') };
     }
-    const { body: converted, usage } = adaptor.convertResponse(json, ctx);
+    const { body: converted, usage, serviceTier: reportedTier } = adaptor.convertResponse(json, ctx);
+    // 上游报告的实际服务档位（响应体，或 Gemini 的响应头）；没报告就不带，结算退回发出去的档位。
+    const servedTier = reportedTier ?? headerServiceTier(upstream, ctx);
     /*
      * 上游没报 usage 时的兜底。Decisions 走自己的估算：它的提示词在 state/
      * questions 里，chat 那版会把它看成空串，于是 Jev 每次都按 0 token 免费结算。
@@ -1020,7 +1095,8 @@ async function attemptUpstream(c: any, args: AttemptArgs): Promise<AttemptResult
         token, user, channelId: channel.id, modelName: requestedModel, upstreamModel: ctx.upstreamModel,
         usage: finalUsage, preConsumed: reservation.amount, options, elapsedMs: Date.now() - started,
         settleRef: reservation.settleRef,
-        billing: { rates: reservation.rates, source: reservation.identity.source, via: reservation.identity.via, billingModel: reservation.identity.billingModel, trace: reservation.trace, spec: reservation.identity.spec, pinTime: new Date(started), n: typeof body.n === 'number' ? body.n : 1 },
+        servedServiceTier: servedTier,
+        billing: { rates: reservation.rates, source: reservation.identity.source, via: reservation.identity.via, billingModel: reservation.identity.billingModel, trace: reservation.trace, spec: reservation.identity.spec, pinTime: new Date(started), n: typeof body.n === 'number' ? body.n : 1, serviceTier: reservation.serviceTier },
       }),
     );
     c.executionCtx?.waitUntil?.(deleteInflight(c.env, requestId));
@@ -1104,7 +1180,7 @@ function hasStreamContent(chunk: any): boolean {
   );
 }
 
-type StreamOut = { chunks: any[]; usage?: Usage; done?: boolean };
+type StreamOut = { chunks: any[]; usage?: Usage; done?: boolean; serviceTier?: string };
 
 /**
  * 预读的结果：要么是可以直接回放给流式管线的产物，要么是一次可以当成「上游失败」处理的
@@ -1193,6 +1269,8 @@ function streamResponse(c: any, upstream: Response, adaptor: ReturnType<typeof g
   const geminiEnc = protocol === 'gemini' ? newGeminiEncoder() : null;
   let usage: Usage | undefined;
   let settled = false;
+  /** 上游报告的实际服务档位：Gemini 一上来就在响应头里给，其余方言在流里某个事件上给。 */
+  let servedTier: string | undefined = headerServiceTier(upstream, ctx);
 
   const settle = () => {
     if (settled) return;
@@ -1206,7 +1284,8 @@ function streamResponse(c: any, upstream: Response, adaptor: ReturnType<typeof g
         token, user, channelId: channel.id, modelName: requestedModel, upstreamModel: ctx.upstreamModel,
         usage: finalUsage, preConsumed: reservation.amount, options, elapsedMs: Date.now() - started,
         settleRef: reservation.settleRef,
-        billing: { rates: reservation.rates, source: reservation.identity.source, via: reservation.identity.via, billingModel: reservation.identity.billingModel, trace: reservation.trace, spec: reservation.identity.spec, pinTime: new Date(started), n: typeof body.n === 'number' ? body.n : 1 },
+        servedServiceTier: servedTier,
+        billing: { rates: reservation.rates, source: reservation.identity.source, via: reservation.identity.via, billingModel: reservation.identity.billingModel, trace: reservation.trace, spec: reservation.identity.spec, pinTime: new Date(started), n: typeof body.n === 'number' ? body.n : 1, serviceTier: reservation.serviceTier },
       }),
     );
   };
@@ -1374,6 +1453,7 @@ function streamResponse(c: any, upstream: Response, adaptor: ReturnType<typeof g
             out = adaptor.convertStreamEvent(step.value, ctx, state);
           }
           if (out.usage && (out.usage.prompt_tokens || out.usage.completion_tokens)) usage = out.usage;
+          if (out.serviceTier) servedTier = out.serviceTier;
           for (const produced of out.chunks) {
             const chunk = shellInbandFailure(produced);
             if (chunk && typeof chunk === 'object') {

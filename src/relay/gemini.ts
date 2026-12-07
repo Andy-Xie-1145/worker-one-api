@@ -55,6 +55,8 @@ export const geminiAdaptor: Adaptor = {
       }
     }
     if (Object.keys(generationConfig).length) body.generationConfig = generationConfig;
+    // 服务档位（flex / priority）是 generateContent 请求体的顶层字段；不传 = 标准档。
+    if (ctx.serviceTier) body.service_tier = ctx.serviceTier;
     if (req.tools?.length) {
       const decls = req.tools
         .filter((t: any) => t.type === 'function' && t.function)

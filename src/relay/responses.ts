@@ -2,6 +2,14 @@ import { type Adaptor, type AdaptorContext, type BuiltRequest, type ChatRequest,
 import type { Usage } from '../lib/billing';
 import { apiPrefix, normalizeUsage } from './openai';
 import { buildDecisionsRequest } from './decisions';
+import { openAiServiceTierHeader, reportedServiceTier } from './service-tier';
+
+/** 上游报告的实际服务档位：非流式响应在顶层，流式在 response.completed 等事件的 response 对象上。 */
+function servedTier(ctx: AdaptorContext, json: any): string | undefined {
+  const raw = json?.response?.service_tier ?? json?.service_tier;
+  return reportedServiceTier(ctx?.channel?.type, typeof raw === 'string' && raw ? raw : undefined);
+}
+const withTier = (tier: string | undefined) => (tier ? { serviceTier: tier } : {});
 
 /**
  * OpenAI Responses API adaptor（渠道类型 `openai-responses`）。
@@ -64,6 +72,9 @@ export const openaiResponsesAdaptor: Adaptor = {
     if (ctx.config.extra_headers && typeof ctx.config.extra_headers === 'object') {
       Object.assign(headers, ctx.config.extra_headers);
     }
+    // OpenAI 的 fast / ultrafast 同时带 OpenAI-Service-Tier（官方：可选，带了必须与请求体一致）。
+    const tierHeader = openAiServiceTierHeader(ctx.serviceTier);
+    if (tierHeader) headers['OpenAI-Service-Tier'] = tierHeader;
 
     // Decisions 不在 /responses 下也不是 chat 形状——整条构造让给 decisions.ts。
     if (ctx.mode === 'decisions') return buildDecisionsRequest(req, ctx, base, headers);
@@ -78,6 +89,8 @@ export const openaiResponsesAdaptor: Adaptor = {
     if (Array.isArray(req.tools) && req.tools.length) body.tools = req.tools.map(flattenTool);
     if (req.tool_choice !== undefined) body.tool_choice = flattenToolChoice(req.tool_choice);
     if (req.stream) body.stream = true;
+    // 服务档位（中继已按渠道方言换算过；见 relay/service-tier.ts）。
+    if (ctx.serviceTier) body.service_tier = ctx.serviceTier;
     // 结构化输出：chat 的 response_format → Responses 的 text.format。
     // 不映射的话，同一份请求走 chat 渠道有 JSON schema、走 Responses 渠道就没有了。
     const rf = (req as any).response_format;
@@ -125,6 +138,9 @@ export const openaiResponsesAdaptor: Adaptor = {
     if (ctx.config.extra_headers && typeof ctx.config.extra_headers === 'object') {
       Object.assign(headers, ctx.config.extra_headers);
     }
+    // 直通时请求体里的 service_tier 由中继按渠道配置改写过（注入默认档位 / 剔除不允许的），这里只管请求头。
+    const tierHeader = openAiServiceTierHeader(ctx.serviceTier);
+    if (tierHeader) headers['OpenAI-Service-Tier'] = tierHeader;
 
     const body: Record<string, any> = { ...((inbound.body ?? {}) as Record<string, any>), model: ctx.upstreamModel };
     delete body.previous_response_id;
@@ -175,7 +191,7 @@ export const openaiResponsesAdaptor: Adaptor = {
     };
     // 上游原样的 output 挂在符号键上（JSON 看不见）：Responses 入站的客户端拿它，见 chatResponseToResponses。
     if (ctx.inboundDialect === 'responses' && Array.isArray(json?.output) && json.output.length) (body as any)[UPSTREAM_OUTPUT] = json.output;
-    return { body, usage: normalizeUsage(responsesUsage(json?.usage)) };
+    return { body, usage: normalizeUsage(responsesUsage(json?.usage)), ...withTier(servedTier(ctx, json)) };
   },
 
   convertStreamEvent(event, ctx, state: StreamState) {
@@ -259,6 +275,7 @@ export const openaiResponsesAdaptor: Adaptor = {
       }
       case 'response.completed': {
         const usage = responsesUsage(json.response?.usage);
+        const tier = servedTier(ctx, json);
         /*
          * Responses 事件流**没有 finish_reason 字段**——官方 spec 里它被 status /
          * incomplete_details.reason 取代，流以 response.completed 收尾。chat 客户端
@@ -282,6 +299,7 @@ export const openaiResponsesAdaptor: Adaptor = {
           ],
           usage,
           done: true,
+          ...withTier(tier),
         };
       }
       /*
@@ -298,6 +316,7 @@ export const openaiResponsesAdaptor: Adaptor = {
           chunks: [finalChunk],
           usage,
           done: true,
+          ...withTier(servedTier(ctx, json)),
         };
       }
       /*
@@ -313,6 +332,7 @@ export const openaiResponsesAdaptor: Adaptor = {
           chunks: [{ id: state.id, object: 'chat.completion.chunk', created: state.created, model: ctx.requestedModel, choices: [], error: { message, type: 'upstream_error', code: err?.code ?? null }, ...(usage ? { usage } : {}) }],
           ...(usage ? { usage } : {}),
           done: true,
+          ...withTier(servedTier(ctx, json)),
         };
       }
       default:

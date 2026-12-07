@@ -7,7 +7,7 @@ import { randomKey } from '../lib/crypto';
 import { publicToken, revealTokenKey } from '../lib/token-key';
 import { requireAdmin, invalidateTokenCache, ensureOwner } from '../lib/auth';
 import { getOptions, setOptions, DEFAULT_OPTIONS } from '../lib/options';
-import { rebuildAbilities, deleteAbilities, listModels, csv, parseConfig, resolveTestModel, validateTokenAclInput, parseTokenAcl, normalizeChannelTags } from '../lib/channel';
+import { rebuildAbilities, deleteAbilities, listModels, csv, parseConfig, resolveTestModel, validateTokenAclInput, parseTokenAcl, normalizeChannelTags, validateChannelConfig } from '../lib/channel';
 import { buildProbeRequest } from '../lib/channel-probe';
 import { listUpstreamModels } from '../lib/upstream-models';
 import { loadModelBilling, ACTUAL_MODEL } from '../lib/model-billing';
@@ -452,7 +452,7 @@ api.get('/channels/meta', requireAdmin, (c) =>
   ),
 );
 
-function channelFromBody(b: any, existing?: ChannelRow): { ch: Omit<ChannelRow, 'id' | 'created_time' | 'test_time' | 'response_time' | 'balance' | 'used_quota'>; priceJson?: string; priceError?: string } {
+function channelFromBody(b: any, existing?: ChannelRow): { ch: Omit<ChannelRow, 'id' | 'created_time' | 'test_time' | 'response_time' | 'balance' | 'used_quota'>; priceJson?: string; priceError?: string; configError?: string } {
   // price_config 不出现 = 不修改（编辑时）；显式传 {} / '' / null = 清空。
   let priceJson: string | undefined;
   if (b.price_config !== undefined || !existing) {
@@ -470,6 +470,10 @@ function channelFromBody(b: any, existing?: ChannelRow): { ch: Omit<ChannelRow, 
   } else {
     tagsJson = existing?.tags ?? '[]';
   }
+  // 额外配置里按结构读取的键（service_tier）配了就必须合法：坏配置在保存时拦下，不等到请求时才发现。
+  const configText = String(b.config ?? existing?.config ?? '');
+  const configError = validateChannelConfig(configText);
+  if (configError) return { ch: null as never, configError };
   return {
     ch: {
       type: String(b.type ?? existing?.type ?? 'openai'),
@@ -483,7 +487,7 @@ function channelFromBody(b: any, existing?: ChannelRow): { ch: Omit<ChannelRow, 
       tags: tagsJson,
       // 旧单值 "group" 列：被 tags 取代，更新时不再改写（惰性遗留）。
       model_mapping: String(b.model_mapping ?? existing?.model_mapping ?? ''),
-      config: String(b.config ?? existing?.config ?? ''),
+      config: configText,
       system_prompt: String(b.system_prompt ?? existing?.system_prompt ?? ''),
       price_config: priceJson !== undefined ? priceJson : (existing?.price_config ?? ''),
     },
@@ -492,8 +496,9 @@ function channelFromBody(b: any, existing?: ChannelRow): { ch: Omit<ChannelRow, 
 
 api.post('/channels', requireAdmin, async (c) => {
   const b = await c.req.json<any>();
-  const { ch, priceError } = channelFromBody(b);
+  const { ch, priceError, configError } = channelFromBody(b);
   if (priceError) return c.json(fail(priceError), 400);
+  if (configError) return c.json(fail(configError), 400);
   if (!ch.name) return c.json(fail('渠道名称不能为空'), 400);
   if (!ch.models) return c.json(fail('至少填写一个模型'), 400);
 
@@ -513,8 +518,9 @@ api.put('/channels/:id', requireAdmin, async (c) => {
   const existing = await c.env.DB.prepare('SELECT * FROM channels WHERE id = ?').bind(id).first<ChannelRow>();
   if (!existing) return c.json(fail('渠道不存在'), 404);
 
-  const { ch, priceError } = channelFromBody(await c.req.json<any>(), existing);
+  const { ch, priceError, configError } = channelFromBody(await c.req.json<any>(), existing);
   if (priceError) return c.json(fail(priceError), 400);
+  if (configError) return c.json(fail(configError), 400);
   await c.env.DB.prepare(
     'UPDATE channels SET type = ?, key = ?, status = ?, name = ?, weight = ?, priority = ?, base_url = ?, models = ?, tags = ?, model_mapping = ?, config = ?, system_prompt = ?, price_config = ? WHERE id = ?',
   )

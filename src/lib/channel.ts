@@ -306,9 +306,10 @@ export function parseConfig(channel: ChannelRow): Record<string, any> {
 }
 
 /**
- * 保存渠道时校验额外配置（`channels.config`）里网关按结构读取的键，目前只有 service_tier。
+ * 保存渠道时校验额外配置（`channels.config`）里网关按结构读取的键：
+ * service_tier（按模型的档位规则）和 service_tier_billing（计费按哪个档位）。
  *
- * 只做「配了就必须合法」：不是 JSON、没配这个键一律放行——其余键历来不校验，请求期由
+ * 只做「配了就必须合法」：不是 JSON、没配这些键一律放行——其余键历来不校验，请求期由
  * parseConfig 兜底。返回 null = 合法，否则是给管理员看的原因。
  */
 export function validateChannelConfig(raw: string | null | undefined): string | null {
@@ -320,7 +321,12 @@ export function validateChannelConfig(raw: string | null | undefined): string | 
     return null;
   }
   const r = validateServiceTierConfig(parsed?.service_tier);
-  return r.ok ? null : r.error;
+  if (!r.ok) return r.error;
+  const billing = parsed?.service_tier_billing;
+  if (billing !== undefined && billing !== null && billing !== '' && billing !== 'requested' && billing !== 'served') {
+    return 'service_tier_billing 只能是 "requested"（按发出去的档位计费，默认）或 "served"（按上游实际报告的档位计费）';
+  }
+  return null;
 }
 
 /** Distinct model names across all enabled channels. */

@@ -433,7 +433,7 @@ test('Anthropic 渠道：档位翻译成 auto / standard_only', async () => {
   try {
     await callAwaited(env, '/v1/chat/completions', ask);
     assert.equal(mock.sent[0].body.service_tier, 'auto', 'fast → auto（有优先容量就用）');
-    assert.equal(JSON.parse(lastConsume(db)!.billing_meta).service_tier, 'standard', '实际档位来自 usage.service_tier');
+    assert.equal(JSON.parse(lastConsume(db)!.billing_meta).served_service_tier, 'standard', '上游报告的档位来自 usage.service_tier（没排上优先容量）');
 
     await callAwaited(env, '/v1/chat/completions', { ...ask, service_tier: 'default' });
     assert.equal(mock.sent[1].body.service_tier, 'standard_only');
@@ -446,9 +446,28 @@ const TIER_PRICE = { 'gpt-test': { in: "service_tier == 'ultrafast' ? 60 : 10", 
 /** 1000 输入 + 100 输出，按费率算出的额度（向上取整的美元 × 500000）。 */
 const quotaFor = (rateIn: number) => Math.ceil(((1000 * rateIn + 100 * 20) / 1_000_000) * 500_000);
 
-test('计费按上游实际服务的档位：请求 ultrafast 但被降级成 default，就按标准价收', async () => {
+test('计费默认按发出去的档位：HPD 这类上游按请求参数收费，回显 default 却收 fast 的 2 倍', async () => {
   const { env, db } = setup();
   setChannel(db, 2, { config: { service_tier: { 'gpt-test': { tiers: ['default', 'ultrafast'], default: 'ultrafast' } } }, price_config: TIER_PRICE });
+  const mock = mockUpstream(chatReply('default'));
+  try {
+    await callAwaited(env, '/v1/chat/completions', CHAT_ASK);
+    const row = lastConsume(db)!;
+    assert.equal(row.quota, quotaFor(60), '发出去的是 ultrafast 就按 ultrafast 收，回显的 default 不参与计费');
+    const meta = JSON.parse(row.billing_meta);
+    assert.equal(meta.service_tier, 'ultrafast');
+    assert.equal(meta.requested_service_tier, 'ultrafast');
+    assert.equal(meta.served_service_tier, 'default', '上游报告的档位另记一条，审计时看得出「要的 ultrafast、它说给的是 default」');
+    assert.match(row.content, /服务档位 ultrafast/);
+  } finally { mock.restore(); }
+});
+
+test('计费按上游实际服务的档位（渠道显式配 service_tier_billing=served）：请求 ultrafast 被降级成 default，就按标准价收', async () => {
+  const { env, db } = setup();
+  setChannel(db, 2, {
+    config: { service_tier: { 'gpt-test': { tiers: ['default', 'ultrafast'], default: 'ultrafast' } }, service_tier_billing: 'served' },
+    price_config: TIER_PRICE,
+  });
   const mock = mockUpstream(chatReply('default'));
   try {
     const { res } = await callAwaited(env, '/v1/chat/completions', CHAT_ASK);
@@ -457,9 +476,9 @@ test('计费按上游实际服务的档位：请求 ultrafast 但被降级成 de
     const row = lastConsume(db)!;
     assert.equal(row.quota, quotaFor(10), '上游报告 default → 按标准价');
     assert.deepEqual(
-      (({ service_tier, requested_service_tier }) => ({ service_tier, requested_service_tier }))(JSON.parse(row.billing_meta)),
-      { service_tier: 'default', requested_service_tier: 'ultrafast' },
-      '两个档位都记下来，审计时分得清「要的」和「实际给的」',
+      (({ service_tier, requested_service_tier, served_service_tier }) => ({ service_tier, requested_service_tier, served_service_tier }))(JSON.parse(row.billing_meta)),
+      { service_tier: 'default', requested_service_tier: 'ultrafast', served_service_tier: undefined },
+      '计费依据和发出去的档位都记；报告的档位与计费依据相同就不重复记',
     );
     assert.match(row.content, /服务档位 default/, '用量日志里要看得见档位');
   } finally { mock.restore(); }
@@ -515,7 +534,10 @@ test('保存渠道：service_tier 配置非法 → 400 并说明原因；合法 
   const bad = await save({ service_tier: { m1: { tiers: ['fast'], default: 'flex' } } });
   assert.equal(bad.status, 400);
   assert.match(((await bad.json()) as any).message, /service_tier/);
-  const good = await save({ service_tier: { m1: { tiers: ['fast'], default: 'fast' } } });
+  const badBasis = await save({ service_tier_billing: 'whatever' });
+  assert.equal(badBasis.status, 400);
+  assert.match(((await badBasis.json()) as any).message, /service_tier_billing/);
+  const good = await save({ service_tier: { m1: { tiers: ['fast'], default: 'fast' } }, service_tier_billing: 'served' });
   assert.equal(good.status, 200);
 });
 

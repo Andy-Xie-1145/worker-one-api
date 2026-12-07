@@ -170,10 +170,13 @@ tier hour minute weekday day month`；运算符：`+ - * / %`、比较、`&& || 
   调用方指定的必须与它相同。调用方要的档位这条渠道不给就换下一条渠道，全都不给才 `400`。
 - 各家写法由网关翻译：Anthropic 只认 `auto` / `standard_only`，Gemini 的标准档是不传字段；
   OpenAI 的 `fast` / `ultrafast` 同时带 `OpenAI-Service-Tier` 请求头。
-- 计费变量 `service_tier` 取上游**实际服务**的档位：请求 `ultrafast` 被降级成 `default`，
-  上游按标准价收，这里也按标准价记；上游没报告才按发出去的档位。OpenAI 方言的 `priority`
-  归一成 `fast`。用量日志的 `billing_meta` 里 `service_tier` 是计费依据，
-  `requested_service_tier` 是发出去的档位。
+- 计费变量 `service_tier` 默认取**发出去**的档位：有的上游（如 HPD）按请求参数收费——
+  `fast` 收 2 倍——回显却是 `default`。渠道 config 写 `"service_tier_billing": "served"`
+  可改成取上游**实际报告**的档位（直连 OpenAI 这类会降级的上游：请求 `ultrafast` 被降级成
+  `default`，上游按标准价收，这里也按标准价记）；上游没报告时两种都退回发出去的档位。
+  OpenAI 方言的 `priority` 归一成 `fast`。`billing_meta` 里 `service_tier` 是计费依据，
+  `requested_service_tier` 是发出去的档位，`served_service_tier` 是上游报告的档位
+  （与计费依据不同时才记）。
 
 ## 路由与容错
 

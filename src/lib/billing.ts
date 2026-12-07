@@ -139,20 +139,18 @@ export async function postConsume(
       pinTime?: Date;
       /** 请求级数量（费率表达式里的 `n`）。 */
       n?: number;
-      /** 发往上游的服务档位（没走档位为空）。上游没报告实际档位时，费率表达式按它求值。 */
+      /** 发往上游的服务档位（没走档位为空）。只用于审计（billing_meta.requested_service_tier）。 */
       serviceTier?: string;
     };
-    /**
-     * 上游报告的**实际**服务档位（Fast 被限流降级时 OpenAI 回 default 并按标准价收）。
-     * 计费以它为准；上游没报告才退回发出去的档位。
-     */
-    servedServiceTier?: string;
+    /** 计费依据的档位：费率表达式里的 `service_tier`。由中继定好（见 routes/relay.ts 的 tierBilling）。 */
+    billedServiceTier?: string;
+    /** 上游报告的实际服务档位；与计费依据不同时另记进 billing_meta.served_service_tier。 */
+    reportedServiceTier?: string;
   },
 ): Promise<number> {
   const { token, user, channelId, modelName, usage, preConsumed, options, elapsedMs } = args;
   let detail: { quota: number; source: PriceSource; trace?: ExprTrace };
-  // 服务的档位：上游报告了的以报告为准，没报告按发出去的。
-  const serviceTier = args.servedServiceTier || args.billing?.serviceTier;
+  const serviceTier = args.billedServiceTier || args.billing?.serviceTier;
   if (args.billing) {
     /*
      * 分档费率按上游实测 token 数重判档。预扣时的 context 只有字符估算
@@ -160,8 +158,8 @@ export async function postConsume(
      * 50 万分档线、按长档双倍计费（2026-11-13 实况）。这里用上游回报的
      * prompt_tokens 对**同一个 spec** 重新求值——计费身份/来源仍然钉住，
      * 只有档位回归实测；pinTime 让时间函数与预扣同时刻，语义不变。
-     * 服务档位（`service_tier` 变量）同理：预扣时按发出去的档位求值，
-     * 结算时换成上游实际服务的档位——被降级的请求上游按标准价收，我们也按标准价记。
+     * 服务档位（`service_tier` 变量）在预扣和结算之间也可能变：默认不变（都是发出去的
+     * 档位）；按上游实际报告计费的渠道，结算时换成它报告的档位。
      * 重新求值失败 → 保守沿用预扣钉住的费率。
      */
     let rates = args.billing.rates;
@@ -224,10 +222,11 @@ export async function postConsume(
         cache_write_1h_tokens: usage.cache_write_1h_tokens ?? 0,
         cache_write_tokens: usage.cache_write_tokens ?? 0,
         ...(args.billing?.trace?.matchedTier ? { tier: args.billing.trace.matchedTier } : {}),
-        // 服务档位：service_tier 是计费依据（上游实际服务的，没报告则是发出去的）；
-        // requested_service_tier 是网关发往上游的——两者不同说明请求被上游降/换档了。
+        // 服务档位：service_tier 是计费依据；requested_service_tier 是网关发往上游的；
+        // served_service_tier 是上游报告实际服务的——与计费依据不同才记（被降级，或回显不可信）。
         ...(serviceTier ? { service_tier: serviceTier } : {}),
         ...(args.billing?.serviceTier ? { requested_service_tier: args.billing.serviceTier } : {}),
+        ...(args.reportedServiceTier && args.reportedServiceTier !== serviceTier ? { served_service_tier: args.reportedServiceTier } : {}),
       }),
     ),
   ];

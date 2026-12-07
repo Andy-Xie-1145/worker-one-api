@@ -28,7 +28,9 @@
  *   Gemini    flex / priority，不传 = 标准档
  *   Anthropic 请求里只能写 auto（有优先容量就用）/ standard_only
  *
- * 跨方言时由 toUpstreamServiceTier 翻译；计费变量 `service_tier` 取上游**实际报告**的档位。
+ * 跨方言时由 toUpstreamServiceTier 翻译。计费变量 `service_tier` 默认取**发出去**的档位——
+ * HPD 这类上游按请求参数收费、回显不可信；渠道 config 写 `service_tier_billing: "served"`
+ * 才取上游实际报告的档位（见 routes/relay.ts 的 tierBilling）。
  */
 
 export interface ServiceTierRule {
@@ -139,10 +141,10 @@ const isOpenAiShaped = (channelType: string): boolean => channelType === 'openai
 const ALIASES: Record<string, string> = { fast: 'fast', priority: 'fast' };
 
 /**
- * 上游**报告**的实际服务档位 → 计费表达式里的 `service_tier`。
+ * 把档位名归一：OpenAI 形状的渠道把旧名 priority 归一成 fast（两者同价，表达式里只需要写
+ * fast 一个名字）；其余方言原样（Gemini / Anthropic 的 priority 是它们自己的档位名）。
  *
- * OpenAI 形状的渠道把旧名 priority 归一成 fast：两者同价，表达式里只需要写 fast 一个名字。
- * 其余方言原样（Gemini / Anthropic 的 priority 是它们自己的档位名）。
+ * 上游**报告**的档位和网关发出去的档位（计费依据的默认值）都先过这一道。
  */
 export function reportedServiceTier(channelType: string | undefined, served: string | undefined): string | undefined {
   if (!served) return undefined;

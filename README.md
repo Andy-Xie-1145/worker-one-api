@@ -195,13 +195,17 @@ supports none**: nothing is injected, and a caller that asks for one gets `400`.
 - The gateway translates each vendor's spelling: Anthropic only accepts
   `auto` / `standard_only`, Gemini's standard tier is an absent field, and
   OpenAI's `fast` / `ultrafast` also send the `OpenAI-Service-Tier` header.
-- The `service_tier` pricing variable is the tier that **actually served** the
-  request: a `ultrafast` request downgraded to `default` is billed by the
-  upstream at the standard rate, and so is it here; only when the upstream
-  reports nothing does it fall back to the tier that was sent. OpenAI's
+- The `service_tier` pricing variable defaults to the tier that was **sent**:
+  some upstreams (HPD, for one) bill by request parameter — `fast` costs 2× —
+  while echoing `default`. Set `"service_tier_billing": "served"` in the channel
+  config to use the tier the upstream **actually reports** instead (direct
+  OpenAI, which downgrades: a `ultrafast` request served as `default` is billed
+  by the upstream at the standard rate, and so is it here). When the upstream
+  reports nothing, both modes fall back to the tier that was sent. OpenAI's
   `priority` is normalised to `fast`. In the usage log's `billing_meta`,
-  `service_tier` is what billing used and `requested_service_tier` is what was
-  sent.
+  `service_tier` is what billing used, `requested_service_tier` is what was
+  sent, and `served_service_tier` is what the upstream reported (recorded only
+  when it differs from what billing used).
 
 ## Routing & fault tolerance
 

@@ -71,6 +71,25 @@ function headerServiceTier(upstream: Response, ctx: AdaptorContext): string | un
 }
 
 /**
+ * 计费按哪个档位（费率表达式里的 `service_tier`）。
+ *
+ * 默认按**发出去**的档位：HPD 这类上游按请求参数收费——请求体 service_tier=fast 就收 2 倍、
+ * 头和体都是 ultrafast 收 6 倍——回显却是 default（2026-12-08 实测）。按回显计费会把
+ * fast / ultrafast 记成标准价。渠道 config 写 `service_tier_billing: "served"` 才按上游
+ * **实际报告**的档位（直连 OpenAI 这类会降级的上游：被降级的请求它按标准价收）；
+ * 上游没报告时两种模式都退回发出去的档位。
+ *
+ * 上游报告的档位无论如何都交给记账另存一条，审计时看得出「要的」和「它说给的」。
+ */
+function tierBilling(ctx: AdaptorContext, sent: string | undefined, reported: string | undefined): { billedServiceTier?: string; reportedServiceTier?: string } {
+  const canonical = reportedServiceTier(ctx.channel.type, sent);
+  return {
+    billedServiceTier: ctx.config.service_tier_billing === 'served' && reported ? reported : canonical,
+    reportedServiceTier: reported,
+  };
+}
+
+/**
  * GET /v1/models — the model list across all enabled channels.
  *
  * 默认只列 chat 能力的模型。decision-only 的（Jev）**必须**被挡在外面：这份列表
@@ -1095,7 +1114,7 @@ async function attemptUpstream(c: any, args: AttemptArgs): Promise<AttemptResult
         token, user, channelId: channel.id, modelName: requestedModel, upstreamModel: ctx.upstreamModel,
         usage: finalUsage, preConsumed: reservation.amount, options, elapsedMs: Date.now() - started,
         settleRef: reservation.settleRef,
-        servedServiceTier: servedTier,
+        ...tierBilling(ctx, reservation.serviceTier, servedTier),
         billing: { rates: reservation.rates, source: reservation.identity.source, via: reservation.identity.via, billingModel: reservation.identity.billingModel, trace: reservation.trace, spec: reservation.identity.spec, pinTime: new Date(started), n: typeof body.n === 'number' ? body.n : 1, serviceTier: reservation.serviceTier },
       }),
     );
@@ -1284,7 +1303,7 @@ function streamResponse(c: any, upstream: Response, adaptor: ReturnType<typeof g
         token, user, channelId: channel.id, modelName: requestedModel, upstreamModel: ctx.upstreamModel,
         usage: finalUsage, preConsumed: reservation.amount, options, elapsedMs: Date.now() - started,
         settleRef: reservation.settleRef,
-        servedServiceTier: servedTier,
+        ...tierBilling(ctx, reservation.serviceTier, servedTier),
         billing: { rates: reservation.rates, source: reservation.identity.source, via: reservation.identity.via, billingModel: reservation.identity.billingModel, trace: reservation.trace, spec: reservation.identity.spec, pinTime: new Date(started), n: typeof body.n === 'number' ? body.n : 1, serviceTier: reservation.serviceTier },
       }),
     );

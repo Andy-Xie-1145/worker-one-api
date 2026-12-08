@@ -32,6 +32,35 @@ const CHANNEL_FIELDS: Record<string, (v: string) => unknown> = {
   tags: (v) => JSON.stringify(v.split(',').map((s) => s.trim()).filter(Boolean)),
 };
 
+/**
+ * token 的 expired=（token new 的 --expired 同）→ expired_time（unix 秒）。四种写法：
+ *   -1                          永不过期
+ *   1796700000                  unix 秒，原样
+ *   10m / 1h / 7d / 30d         从现在起多久之后过期——和后台表单的快捷按钮同一套写法
+ *   2026-12-31T00:00:00+08:00   ISO 时间。CLI 在服务端（UTC）执行：不带时区的按 UTC 算，要本地时间就带上时区。
+ * 认不出来返回 null，调用方回「值非法」。
+ */
+export function parseExpiry(v: string, nowMs: number = Date.now()): number | null {
+  const s = String(v ?? '').trim();
+  if (s === '-1') return -1;
+  if (/^\d+$/.test(s)) return Number(s);
+  const dur = /^(\d+(?:\.\d+)?)\s*([mhd])$/i.exec(s);
+  if (dur) {
+    const sec = Number(dur[1]) * ({ m: 60, h: 3600, d: 86400 } as Record<string, number>)[dur[2].toLowerCase()];
+    return Number.isFinite(sec) && sec > 0 ? Math.floor(nowMs / 1000) + Math.round(sec) : null;
+  }
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) {
+    const ms = Date.parse(s);
+    return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
+  }
+  return null;
+}
+
+/** expired_time 的人话。CLI 在服务端跑，时间一律明示 UTC，免得和本地时间混。 */
+function expirySummary(sec: number): string {
+  return sec === -1 ? '永不' : `${new Date(sec * 1000).toISOString().replace('T', ' ').slice(0, 19)} UTC`;
+}
+
 /** token set 允许修改的字段 → SQL 列名 + 归一化（usd 是 CLI 别名，落在 remain_quota 上）。 */
 const TOKEN_FIELDS: Record<string, { column: string; norm: (v: string) => unknown }> = {
   name: { column: 'name', norm: (v) => v },
@@ -39,7 +68,7 @@ const TOKEN_FIELDS: Record<string, { column: string; norm: (v: string) => unknow
   usd: { column: 'remain_quota', norm: (v) => Math.max(0, Math.round((Number(v.replace(/^\$/, '')) || 0) * QUOTA_PER_USD)) },
   unlimited: { column: 'unlimited_quota', norm: (v) => (['1', 'true', 'on', 'yes'].includes(v.toLowerCase()) ? 1 : 0) },
   status: { column: 'status', norm: (v) => ({ '1': 1, on: 1, enable: 1, '2': 2, off: 2, disable: 2 })[v] ?? null },
-  expired: { column: 'expired_time', norm: (v) => Number(v) },
+  expired: { column: 'expired_time', norm: (v) => parseExpiry(v) ?? Number.NaN },
   // 渠道 ACL：channels_acl=whitelist:1,2,cn（只允许；条目=渠道 ID 或 分组名）|
   // blacklist:3（禁止）| off（清除 = 不限制）。白名单冒号后留空 = 全禁（等价禁用该令牌）。
   channels_acl: {
@@ -414,7 +443,7 @@ async function tokenCmd(env: Env, args: string[]): Promise<CliResult> {
     }
     case 'new': {
       const name = rest[0];
-      if (!name) return { ok: false, output: '用法：token new <名称> [--usd 10 | --unlimited] [--models a,b]' };
+      if (!name) return { ok: false, output: '用法：token new <名称> [--usd 10 | --unlimited] [--models a,b] [--expired 1h]' };
       const flags = flagsOf(rest);
       const key = randomKey(24);
       const unlimited = flags.has('--unlimited') ? 1 : 0;
@@ -423,10 +452,14 @@ async function tokenCmd(env: Env, args: string[]): Promise<CliResult> {
       const aclFlag = flags.get('--channels-acl');
       const aclNorm = aclFlag === undefined ? '' : TOKEN_FIELDS.channels_acl.norm(aclFlag);
       if (aclNorm === null) return { ok: false, output: `--channels-acl 格式：whitelist:1,2 | blacklist:3 | off（收到 "${aclFlag}"）` };
+      // 过期时间：-1（永不）| 10m/1h/7d/30d | unix 秒 | 带时区的 ISO，见 parseExpiry。
+      const expiredFlag = flags.get('--expired');
+      const expired = expiredFlag === undefined ? -1 : parseExpiry(expiredFlag);
+      if (expired === null) return { ok: false, output: `--expired 格式：-1（永不） | 10m/1h/7d/30d（多久后过期） | unix 秒 | 带时区的 ISO 时间（收到 "${expiredFlag}"）` };
       await env.DB.prepare(
-        'INSERT INTO tokens (user_id, key, status, name, created_time, accessed_time, expired_time, remain_quota, unlimited_quota, models, channel_acl) VALUES (?, ?, ?, ?, ?, ?, -1, ?, ?, ?, ?)',
+        'INSERT INTO tokens (user_id, key, status, name, created_time, accessed_time, expired_time, remain_quota, unlimited_quota, models, channel_acl) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       )
-        .bind(owner.id, key, TokenStatusEnabled, name, now(), now(), unlimited ? 0 : Math.round((Number.isFinite(usdAmount) ? usdAmount : 0) * QUOTA_PER_USD), unlimited, models, aclNorm as string)
+        .bind(owner.id, key, TokenStatusEnabled, name, now(), now(), expired, unlimited ? 0 : Math.round((Number.isFinite(usdAmount) ? usdAmount : 0) * QUOTA_PER_USD), unlimited, models, aclNorm as string)
         .run();
       const created = await env.DB.prepare('SELECT * FROM tokens WHERE key = ?').bind(key).first<TokenRow>();
       const quotaText = unlimited ? '无限额度' : Number.isFinite(usdAmount) ? `$${usdAmount}` : '0 额度（可用 --usd/--unlimited 调整）';
@@ -434,7 +467,7 @@ async function tokenCmd(env: Env, args: string[]): Promise<CliResult> {
       return {
         ok: true,
         output: [
-          `令牌 #${created!.id}「${name}」已创建（${quotaText}${models ? `，模型：${models}` : ''}）`,
+          `令牌 #${created!.id}「${name}」已创建（${quotaText}${models ? `，模型：${models}` : ''}，过期：${expirySummary(expired)}）`,
           `密钥：${maskTokenKey(key)}（明文不显示）`,
           `取回明文：token key ${created!.id}   ※ 会打印完整密钥，别在共享屏幕/录屏环境敲`,
         ].join('\n'),
@@ -445,7 +478,7 @@ async function tokenCmd(env: Env, args: string[]): Promise<CliResult> {
       const t = await env.DB.prepare('SELECT * FROM tokens WHERE id = ?').bind(id).first<TokenRow>();
       if (!t) return { ok: false, output: `令牌 #${rest[0]} 不存在` };
       const kv = kvOf(rest.slice(1));
-      if (!kv.size) return { ok: false, output: `用法：token set <id> name=新名称 models=a,b usd=10 unlimited=1|0 status=1|2 expired=-1\n可改字段：${Object.keys(TOKEN_FIELDS).join(', ')}` };
+      if (!kv.size) return { ok: false, output: `用法：token set <id> name=新名称 models=a,b usd=10 unlimited=1|0 status=1|2 expired=-1|unix秒|10m/1h/7d/30d|ISO时间\n可改字段：${Object.keys(TOKEN_FIELDS).join(', ')}` };
       const sets: string[] = [];
       const binds: unknown[] = [];
       for (const [field, raw2] of kv) {
@@ -465,7 +498,7 @@ async function tokenCmd(env: Env, args: string[]): Promise<CliResult> {
       const updated = await env.DB.prepare('SELECT * FROM tokens WHERE id = ?').bind(id).first<TokenRow>();
       return {
         ok: true,
-        output: `令牌 #${id}「${updated!.name}」已更新（${updated!.unlimited_quota ? '无限' : usd(updated!.remain_quota)}，模型：${updated!.models || '全部'}，渠道ACL：${aclSummary(updated!.channel_acl)}，状态=${updated!.status}）`,
+        output: `令牌 #${id}「${updated!.name}」已更新（${updated!.unlimited_quota ? '无限' : usd(updated!.remain_quota)}，模型：${updated!.models || '全部'}，渠道ACL：${aclSummary(updated!.channel_acl)}，状态=${updated!.status}，过期：${expirySummary(updated!.expired_time)}）`,
       };
     }
     case 'key': {
@@ -883,16 +916,20 @@ function helpText(command?: string): string {
     'token list',
     '  令牌列表：ID / 名称 / 密钥遮罩 / 状态 / 剩余额度 / 已用 / 模型限制 / 渠道ACL。',
     '',
-    'token new <名称> [--usd N | --unlimited] [--models a,b] [--channels-acl whitelist:1,2]',
+    'token new <名称> [--usd N | --unlimited] [--models a,b] [--channels-acl whitelist:1,2] [--expired 1h]',
     '  创建令牌，只回报 #ID、名称和密钥遮罩，不打印明文。',
     '  --usd 设额度；--unlimited 不限额；--models 限制这把 Key 只能调指定模型（逗号分隔，留空 = 全部）。',
     '  --channels-acl 渠道白/黑名单（与 --models 叠加：先限模型再选渠道）。',
+    '  --expired 过期时间，写法同 token set 的 expired=（见下）；不写 = 永不过期。',
     '  例：token new 笔记本 --unlimited --models deepseek-v4-pro,gpt-4o',
     '  例：token new GPT专线 --unlimited --channels-acl whitelist:4',
+    '  例：token new 临时 --expired 10m',
     '  拿明文：token key <id>',
     '',
-    'token set <id> name=... models=a,b usd=N unlimited=1|0 status=1|2 expired=<unix> channels_acl=whitelist:1,2',
-    '  按字段修改（一次可改多个）；expired 为 unix 秒，-1 = 永不过期。',
+    'token set <id> name=... models=a,b usd=N unlimited=1|0 status=1|2 expired=<...> channels_acl=whitelist:1,2',
+    '  按字段修改（一次可改多个）。expired 四种写法：',
+    '    -1 = 永不过期；unix 秒；「多久后过期」10m / 1h / 7d / 30d（与后台快捷按钮同一套写法）；',
+    '    带时区的 ISO 时间（如 2030-01-01T00:00:00+08:00）。CLI 在服务端执行，不带时区的按 UTC 算。',
     '  channels_acl=whitelist:1,2（只允许渠道 1、2）| blacklist:3（禁止渠道 3）| off（不限制）。',
     '  ※ 白名单冒号后留空（whitelist:）= 全禁，等价于停用该令牌；黑名单留空（blacklist:）= 全放。',
     '',

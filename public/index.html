@@ -107,10 +107,33 @@ const QUOTA_PER_USD = 500000;
  * 所以页面每隔几分钟、以及每次切回标签页/获得焦点时，都跟 /api/status 对一次构建号：
  * 不一致先自动重载一次，重载后还不一致就挂横幅让人硬刷新，绝不带着旧逻辑继续跑。
  */
-const SPA_BUILD = '2026-11-24.1';
+const SPA_BUILD = '2026-12-08.1';
 const usd = (q) => '$' + (Number(q || 0) / QUOTA_PER_USD).toFixed(4);
 const num = (s) => { const n = Number(s); return Number.isFinite(n) ? n : 0; };
 const ts = (t) => (!t || t < 0) ? '—' : new Date(t * 1000).toLocaleString('zh-CN', { hour12: false });
+
+// @expiry-begin —— 令牌过期时间的换算。test/token-expiry 会把这一段抽出来在 Node 里跑：保持纯函数、不碰 DOM。
+// 表单里的时间一律按**浏览器本地时间**填写和显示；这里把时区明示出来，免得和 UTC 混。
+const tzOffset = (d) => { const m = -d.getTimezoneOffset(); const s = m >= 0 ? '+' : '-'; const a = Math.abs(m); return `UTC${s}${String(Math.floor(a / 60)).padStart(2, '0')}:${String(a % 60).padStart(2, '0')}`; };
+const TZ_NAME = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+const TZ_LABEL = (TZ_NAME ? TZ_NAME + ' ' : '') + tzOffset(new Date());
+/** epoch 秒 → <input type="datetime-local"> 的值（本地时间）。不能用 toISOString()：那是 UTC，东八区会差 8 小时。 */
+const toLocalInput = (sec) => { const d = new Date(sec * 1000); const p = (n) => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`; };
+/** <input type="datetime-local"> 的值（本地时间）→ epoch 秒；格式不对返回 NaN。按分量显式构造，不依赖浏览器对无时区字符串的解析。 */
+const localInputToEpoch = (s) => {
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(String(s || '').trim());
+  if (!m) return NaN;
+  const d = new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +(m[6] ?? 0));
+  // 分量越界（13 月、99 点、2 月 30 日）会被 Date 顺手进位成别的日子，逐项核对才算数。
+  const ok = d.getFullYear() === +m[1] && d.getMonth() === +m[2] - 1 && d.getDate() === +m[3] && d.getHours() === +m[4] && d.getMinutes() === +m[5];
+  return ok ? Math.floor(d.getTime() / 1000) : NaN;
+};
+const DUR_SEC = { m: 60, h: 3600, d: 86400 };
+/** 快捷按钮：[写法（数字 + m/h/d）, 按钮文案]。 */
+const QUICK_EXPIRY = [['10m', '10 分钟'], ['1h', '1 小时'], ['1d', '1 天'], ['7d', '7 天'], ['30d', '30 天']];
+/** 「时长后过期」：nowMs + n 个单位 → epoch 秒。n 不是正数或单位不认识 → NaN。 */
+const expiryAfter = (nowMs, n, unit) => { const k = DUR_SEC[unit]; const x = Number(n); return k && Number.isFinite(x) && x > 0 ? Math.floor(nowMs / 1000) + Math.round(x * k) : NaN; };
+// @expiry-end
 
 function toast(msg, kind = '') {
   const el = $(`<div class="toast ${kind}">${esc(msg)}</div>`);
@@ -446,7 +469,7 @@ async function loadTokens(view) {
 
   view.replaceChildren($(`<div class="card">
     <div class="row" style="margin-bottom:12px"><h2 style="margin:0;flex:1">令牌</h2><button class="primary" id="new">新建令牌</button></div>
-    ${table(['ID', '名称', '密钥', '状态', '剩余额度', '已用', '过期时间', '模型限制', '渠道ACL', '操作'], rows, (t) => {
+    ${table(['ID', '名称', '密钥', '状态', '剩余额度', '已用', `过期时间（${tzOffset(new Date())}）`, '模型限制', '渠道ACL', '操作'], rows, (t) => {
       const aclTag = t.channel_acl ? `<span class="tag" title="渠道 ACL">${t.channel_acl.mode === 'whitelist' ? '白' : '黑'}[${esc(t.channel_acl.channels.join(',') || '空')}]</span>` : '<span class="muted">不限</span>';
       return `<tr>
       <td>${t.id}</td><td>${esc(t.name)}</td>
@@ -470,7 +493,22 @@ async function loadTokens(view) {
     <label>名称</label><input id="name" value="${esc(t.name || '')}">
     <label>额度（美元，留空或勾选无限则不限）</label><input id="quota" type="number" step="0.01" value="${t.remain_quota ? (t.remain_quota / QUOTA_PER_USD).toFixed(4) : ''}">
     <label><input type="checkbox" id="unl" style="width:auto" ${t.unlimited_quota ? 'checked' : ''}> 无限额度</label>
-    <label>过期时间（留空为永不过期）</label><input id="exp" type="datetime-local" value="${t.expired_time > 0 ? new Date(t.expired_time * 1000).toISOString().slice(0, 16) : ''}">
+    <label>过期时间（留空 = 永不过期）<span class="muted"> · 按 <span class="mono" id="expTz">${esc(TZ_LABEL)}</span> 填写</span></label>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+      <input id="exp" type="datetime-local" value="${t.expired_time > 0 ? toLocalInput(t.expired_time) : ''}" style="flex:1 1 200px;width:auto;min-width:180px">
+      <button type="button" id="expNever">永不过期</button>
+    </div>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:6px">
+      <span class="muted">快捷</span>
+      ${QUICK_EXPIRY.map(([v, l]) => `<button type="button" data-exp="${v}">${l}</button>`).join('')}
+    </div>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:6px">
+      <span class="muted">或在</span>
+      <input id="expDur" type="number" min="1" step="1" style="width:96px" placeholder="时长">
+      <select id="expUnit" style="width:auto"><option value="m">分钟</option><option value="h" selected>小时</option><option value="d">天</option></select>
+      <span class="muted">后过期</span>
+      <span class="muted" id="expResult"></span>
+    </div>
     <label>可用模型（勾选；全不勾 = 全部。列表 = 内置价表 ∪ 各渠道模型 ∪ 本令牌已选）</label>
     <div id="modelBoxes" style="border:1px solid var(--border);border-radius:8px;padding:8px;max-height:220px;overflow:auto;margin-bottom:6px">
       ${modelUniverse.map((m) => `<label style="margin:2px 0;display:flex;align-items:center;gap:4px"><input type="checkbox" data-m="${esc(m)}" style="width:auto"${modelChecked.has(m) ? ' checked' : ''}> <span class="mono">${esc(m)}</span></label>`).join('') || '<span class="muted">（暂无可选模型）</span>'}
@@ -502,11 +540,15 @@ async function loadTokens(view) {
     const aclmode = val(dlg, 'aclmode');
     const ids = [...dlg.querySelectorAll('[data-aclc]:checked')].map((x) => Number(x.dataset.aclc));
     const groups = [...dlg.querySelectorAll('[data-aclg]:checked')].map((x) => x.dataset.aclg);
+    const expText = val(dlg, 'exp');
+    const expEpoch = expText ? localInputToEpoch(expText) : -1;
+    // 格式不对不能放过去：NaN 经 JSON 变成 null，后端会当成「永不过期」。
+    if (Number.isNaN(expEpoch)) throw new Error('过期时间格式不对：请重新选择时间点，或点「永不过期」');
     return {
       name: val(dlg, 'name') || '默认令牌',
       remain_quota: Math.round((parseFloat(val(dlg, 'quota')) || 0) * QUOTA_PER_USD),
       unlimited_quota: dlg.querySelector('#unl').checked,
-      expired_time: val(dlg, 'exp') ? Math.floor(new Date(val(dlg, 'exp')).getTime() / 1000) : -1,
+      expired_time: expEpoch,
       models: [...dlg.querySelectorAll('#modelBoxes [data-m]:checked')].map((x) => x.dataset.m).filter(Boolean)
         .concat((val(dlg, 'modelsExtra') || '').split(',').map((s) => s.trim()).filter(Boolean)).join(','),
       channel_acl: aclmode ? { mode: aclmode, channels: [...ids, ...groups] } : null,
@@ -522,6 +564,24 @@ async function loadTokens(view) {
     sel.onchange = sync; sync();
   };
 
+  // 过期时间：快捷按钮和「时长后过期」都是把「现在 + 时长」换算成**本地时间**填进 #exp——
+  // 保存的永远是绝对时间点（epoch 秒），换算只在填入的那一刻发生一次。
+  const wireExpiry = (dlg) => {
+    const exp = dlg.querySelector('#exp'), dur = dlg.querySelector('#expDur'), unit = dlg.querySelector('#expUnit'), out = dlg.querySelector('#expResult');
+    if (!exp) return;
+    const fill = (sec) => {
+      if (!Number.isFinite(sec)) { out.textContent = ''; return; }
+      exp.value = toLocalInput(sec);
+      out.textContent = `→ ${ts(sec)}（${TZ_LABEL}）过期`;
+    };
+    dlg.querySelectorAll('[data-exp]').forEach((b) => (b.onclick = () => { const [, n, u] = /^(\d+)([mhd])$/.exec(b.dataset.exp); dur.value = n; unit.value = u; fill(expiryAfter(Date.now(), n, u)); }));
+    const apply = () => fill(expiryAfter(Date.now(), dur.value, unit.value));
+    dur.oninput = apply; unit.onchange = apply;
+    dlg.querySelector('#expNever').onclick = () => { exp.value = ''; dur.value = ''; out.textContent = ''; };
+    // 手改了时间点，时长框就对不上了：清掉免得误导。
+    exp.oninput = () => { dur.value = ''; out.textContent = ''; };
+  };
+
   document.getElementById('new').onclick = () => {
     const dlg = dialog('新建令牌', form({}, chans), async (dlg) => {
       const t = await api('/tokens', { method: 'POST', body: collect(dlg) });
@@ -534,6 +594,7 @@ async function loadTokens(view) {
       await loadTokens(view);
     });
     wireAcl(dlg); // 打开即同步一次
+    wireExpiry(dlg);
   };
 
   view.querySelectorAll('[data-edit]').forEach((b) => (b.onclick = () => {
@@ -544,6 +605,7 @@ async function loadTokens(view) {
       toast('已保存', 'ok'); await loadTokens(view);
     });
     wireAcl(dlg); // 打开即同步（双保险）
+    wireExpiry(dlg);
   }));
 
   view.querySelectorAll('[data-del]').forEach((b) => (b.onclick = async () => {

@@ -186,6 +186,10 @@ Responses 的 `reasoning.effort` ⇄ chat 的 `reasoning_effort`；Gemini 渠道
 （Gemini 4 关不掉思考、也不认 `minimal`），`xhigh` 只有氢和氖有，其余降到 `high`。
 调用方没指定才轮到渠道 config 的 `thinking_budget`（只对非 4 系列生效——它在 Gemini 4 上
 已废弃，一律不发），再没有才是「非 4 系列默认最低档 `LOW`」。
+Anthropic 渠道翻成 Messages API 的顶层 `output_config.effort`（`low` / `medium` / `high` /
+`xhigh` / `max`；`minimal` 落到 `low`；`none` 关思考——Sonnet 5.5 用 `between_tools`、
+Haiku 5.5 用 `disabled`，关不掉的模型只降到 `low`）。Claude 4.7 起已废弃、带了会 400 的
+`thinking.budget_tokens` 不发。
 客户端明确要了推理摘要（`reasoning.summary`）才带 `includeThoughts`——思考摘要按输出
 token 计费，不默认开。上游回了思考文本，一律经 `reasoning_content` 回给客户端。
 

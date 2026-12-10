@@ -220,7 +220,12 @@ off and rejects `minimal`; `xhigh` exists only on Hydrogen and Neon and drops to
 `high` elsewhere). Only when the caller says nothing does the channel config's
 `thinking_budget` apply (non-Gemini-4 only — it is deprecated on Gemini 4 and
 never sent there), and failing that, non-4 models default to the lowest level
-`LOW`. `includeThoughts` is sent only when the client explicitly asks for
+`LOW`. On Anthropic channels it becomes the Messages API's top-level
+`output_config.effort` (`low` / `medium` / `high` / `xhigh` / `max`; `minimal`
+lands on `low`; `none` turns thinking off — `between_tools` on Sonnet 5.5,
+`disabled` on Haiku 5.5, and only drops to `low` on models that cannot turn it
+off). The `thinking.budget_tokens` form, deprecated since Claude 4.7 where it
+is a 400, is never sent. `includeThoughts` is sent only when the client explicitly asks for
 reasoning summaries (`reasoning.summary`) — summaries are billed as output
 tokens. Thinking text coming back from the upstream always travels through
 `reasoning_content`.

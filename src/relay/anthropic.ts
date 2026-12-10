@@ -116,6 +116,32 @@ function autoMarkCache(body: Record<string, any>): void {
   }
 }
 
+/** Messages API 现行的推理强度档位（顶层 output_config.effort）。 */
+const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+/**
+ * 调用方的推理强度（OpenAI 的说法）→ Anthropic Messages API 的请求字段。
+ *
+ * low / medium / high / xhigh / max 原样发；没有 minimal 这一档，落到 low；不认识的值原样发
+ * （让上游报错，好过悄悄按默认档跑）。
+ *
+ * none = 关思考，各模型关法不同（官方 Thinking 文档）：
+ *   Sonnet 5.5 → thinking.type: between_tools；Haiku 5.5 → disabled（两者 effort 都必须 ≤ high）；
+ *   Opus 5.5、Fable 5.1 关不掉（disabled 直接 400）→ 只降到 low。不认识的模型也按关不掉处理。
+ *
+ * 绝不发 thinking.type: enabled / budget_tokens：那是 Claude 4.6 及以前的写法，4.7 及以后直接 400。
+ */
+function effortOf(effort: string, model: string): Record<string, any> {
+  const want = String(effort).toLowerCase();
+  const name = model.toLowerCase();
+  if (want === 'none') {
+    if (name.includes('sonnet-5-5')) return { output_config: { effort: 'low' }, thinking: { type: 'between_tools' } };
+    if (name.includes('haiku-5-5')) return { output_config: { effort: 'low' }, thinking: { type: 'disabled' } };
+    return { output_config: { effort: 'low' } };
+  }
+  return { output_config: { effort: want === 'minimal' ? 'low' : want } };
+}
+
 /** Native Anthropic Messages API <-> OpenAI chat-completions. */
 export const anthropicAdaptor: Adaptor = {
   name: 'anthropic',
@@ -136,6 +162,9 @@ export const anthropicAdaptor: Adaptor = {
     if (typeof req.temperature === 'number') body.temperature = req.temperature;
     if (typeof req.top_p === 'number') body.top_p = req.top_p;
     if (req.stop) body.stop_sequences = Array.isArray(req.stop) ? req.stop : [req.stop];
+    // 推理强度：调用方指定了就翻成 output_config.effort（见 effortOf）；没指定不带，用模型默认。
+    // 2026-12-11：这个字段以前在这条跨方言路径上被静默丢弃——要 high 推理的请求按模型默认档跑。
+    if (typeof req.reasoning_effort === 'string' && req.reasoning_effort) Object.assign(body, effortOf(req.reasoning_effort, ctx.upstreamModel));
     if (req.tools?.length) {
       body.tools = req.tools
         .filter((t: any) => t.type === 'function' && t.function)

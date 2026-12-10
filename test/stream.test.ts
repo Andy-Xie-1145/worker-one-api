@@ -132,6 +132,38 @@ test('anthropic: system messages are hoisted out of the message list', () => {
   assert.equal(built.headers['x-api-key'], 'k');
 });
 
+/*
+ * 依据（2026-12-12 核对官方文档）：
+ *   https://platform.claude.com/docs/en/api/messages/create              output_config.effort：low / medium / high / xhigh / max
+ *   https://platform.claude.com/docs/en/build-with-claude/effort           未设置 = 模型默认级别
+ *   https://platform.claude.com/docs/en/build-with-claude/thinking         关思考的各模型差异；disabled 在部分模型上 400
+ *   https://platform.claude.com/docs/en/build-with-claude/extended-thinking thinking.type: enabled + budget_tokens 在 Claude 4.7+ 直接 400
+ */
+test('anthropic: reasoning_effort → output_config.effort（Messages API 的现行写法），不再静默丢弃', () => {
+  // 这条跨方言路径（chat / Responses 入站 → anthropic 渠道）逐字段手写请求体，以前唯独没接
+  // reasoning_effort：DSH 走 Responses 要 high 推理，Claude 按模型默认档跑，调用方要的强度无声消失。
+  const effortBody = (req: object, model = 'claude-opus-5-5') =>
+    JSON.parse(anthropicAdaptor.buildRequest({ model: 'm', messages: [{ role: 'user', content: 'hi' }], ...req } as any, { ...ctx(model), upstreamModel: model }).body);
+  for (const level of ['low', 'medium', 'high', 'xhigh', 'max']) {
+    assert.deepEqual(effortBody({ reasoning_effort: level }).output_config, { effort: level }, level);
+  }
+  assert.deepEqual(effortBody({ reasoning_effort: 'HIGH' }).output_config, { effort: 'high' }, '不分大小写');
+  assert.deepEqual(effortBody({ reasoning_effort: 'minimal' }).output_config, { effort: 'low' }, '没有 minimal 这一档，落到 low');
+  assert.equal(effortBody({}).output_config, undefined, '调用方没指定：不带，用模型默认');
+  assert.equal(effortBody({ reasoning_effort: 'high' }).thinking, undefined, '要强度只动 effort；绝不发 thinking.type: enabled / budget_tokens（Claude 4.7+ 直接 400）');
+});
+
+test('anthropic: none = 关思考，各模型关法不同；关不掉的和不认识的模型只降到 low', () => {
+  const body = (model: string) =>
+    JSON.parse(anthropicAdaptor.buildRequest({ model: 'm', messages: [{ role: 'user', content: 'hi' }], reasoning_effort: 'none' } as any, { ...ctx(model), upstreamModel: model }).body);
+  assert.deepEqual([body('claude-sonnet-5-5').thinking, body('claude-sonnet-5-5').output_config], [{ type: 'between_tools' }, { effort: 'low' }], 'Sonnet 5.5：between_tools，effort 必须 ≤ high');
+  assert.deepEqual([body('claude-haiku-5-5-20261101').thinking, body('claude-haiku-5-5-20261101').output_config], [{ type: 'disabled' }, { effort: 'low' }], 'Haiku 5.5：disabled，带日期后缀的型号名也认');
+  for (const m of ['claude-opus-5-5', 'claude-fable-5-1', 'some-other-claude']) {
+    const b = body(m);
+    assert.deepEqual([b.thinking, b.output_config], [undefined, { effort: 'low' }], `${m}：关不掉（disabled 会 400），不发 thinking，只降到 low`);
+  }
+});
+
 // ---------------------------------------------------------------- Gemini
 
 test('gemini: converts candidates and counts thoughts as output tokens', async () => {

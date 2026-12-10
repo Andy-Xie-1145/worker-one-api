@@ -1,4 +1,4 @@
-import { type ChatRequest, REASONING_ITEM, UPSTREAM_OUTPUT } from './adaptor';
+import { type ChatRequest, REASONING_ITEM, UPSTREAM_OUTPUT, WANT_REASONING_SUMMARY } from './adaptor';
 import type { Usage } from '../lib/billing';
 
 /**
@@ -97,6 +97,9 @@ export function responsesToChatRequest(raw: any): ChatRequest {
   // 只有客户端显式给了才透传：给普通模型塞 reasoning_effort 有的上游会直接 400。
   const effort = raw.reasoning && typeof raw.reasoning === 'object' ? raw.reasoning.effort : undefined;
   if (typeof effort === 'string' && effort) (req as any).reasoning_effort = effort;
+  // reasoning.summary（客户端要推理摘要）：记在符号键上，只有 Gemini 这类需要显式打开的上游才读它。
+  const summary = raw.reasoning && typeof raw.reasoning === 'object' ? raw.reasoning.summary : undefined;
+  if (typeof summary === 'string' && summary && summary !== 'none') (req as any)[WANT_REASONING_SUMMARY] = true;
   // text.format → chat 的 response_format（结构化输出）。
   const format = raw.text && typeof raw.text === 'object' ? raw.text.format : undefined;
   const responseFormat = responsesFormatToChat(format);

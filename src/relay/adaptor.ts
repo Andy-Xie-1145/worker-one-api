@@ -28,8 +28,8 @@ export interface BuiltRequest {
 /**
  * 入站原始请求体（按客户端方言），用于**同方言直通**。
  *
- * 挂在 ChatRequest 上的符号键：JSON.stringify 与对象展开都会忽略符号，
- * 所以它既不会漏进上游请求体，也不会被任何 `{...req}` 顺手拷走。
+ * 挂在 ChatRequest 上的符号键：出站请求体一律经 JSON.stringify，而它忽略符号键，
+ * 所以原始请求体不会漏进上游请求体。（对象展开其实会带上符号键，但带过去也序列化不出去。）
  *
  * 为什么需要它：中枢（chat 形状）表达不了方言特有的东西——Anthropic 的
  * `cache_control` 缓存断点、Responses 的 `include`/`store`/`metadata` 等。
@@ -37,6 +37,15 @@ export interface BuiltRequest {
  * 带 cache_control 的请求经网关后完全不走缓存，直连上游则命中 1357 token）。
  */
 export const INBOUND_RAW = Symbol('inbound_raw');
+
+/**
+ * 客户端明确要了推理摘要（如 Responses 的 `reasoning.summary`）：挂在 ChatRequest 上的符号键。
+ *
+ * 只有需要为此做点什么的出站适配器读它——Gemini 默认不回思考文本，要显式打开
+ * `thinkingConfig.includeThoughts`。出站请求体一律是 JSON.stringify 出来的，它忽略符号键，
+ * 所以 OpenAI 形状出站的 `{ ...req }` 虽然会把这个键展开过去，也不会让它成为上游的未知参数。
+ */
+export const WANT_REASONING_SUMMARY = Symbol('want_reasoning_summary');
 
 export interface InboundRawBody {
   dialect: 'openai' | 'anthropic' | 'responses' | 'gemini';

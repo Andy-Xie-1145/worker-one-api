@@ -97,7 +97,8 @@ export function geminiToChatRequest(raw: any, model: string): ChatRequest {
     const tc = gc.thinkingConfig ?? gc.thinking_config;
     if (tc) {
       const level = tc.thinkingLevel ?? tc.thinking_level;
-      if (typeof level === 'string' && level) req.reasoning_effort = level;
+      // generateContent 的枚举值是大写（HIGH）；中枢一律用小写（OpenAI 的说法）。
+      if (typeof level === 'string' && level) req.reasoning_effort = level.toLowerCase();
       else if (Number(tc.thinkingBudget ?? tc.thinking_budget) === 0) req.reasoning_effort = 'minimal';
     }
   }
@@ -137,6 +138,8 @@ export function chatFinishToGemini(reason: string | null | undefined): string {
 export function chatResponseToGemini(chat: any, model: string): any {
   const msg = chat?.choices?.[0]?.message ?? {};
   const parts: any[] = [];
+  // 推理文本（中枢的 reasoning_content）按 Gemini 的写法是带 thought 标记的部分，排在正文之前。
+  if (typeof msg.reasoning_content === 'string' && msg.reasoning_content) parts.push({ text: msg.reasoning_content, thought: true });
   if (typeof msg.content === 'string' && msg.content) parts.push({ text: msg.content });
   for (const tc of msg.tool_calls ?? []) {
     let args: any = {};
@@ -183,8 +186,9 @@ export function encodeGeminiChunk(enc: GeminiEncoder, chatChunk: any, model: str
   const choice = chatChunk?.choices?.[0];
   const delta = choice?.delta;
   const parts: any[] = [];
+  // 推理文本要带 thought 标记，否则客户端会把它当成正文。
+  if (typeof delta?.reasoning_content === 'string' && delta.reasoning_content) parts.push({ text: delta.reasoning_content, thought: true });
   if (typeof delta?.content === 'string' && delta.content) parts.push({ text: delta.content });
-  if (typeof delta?.reasoning_content === 'string' && delta.reasoning_content) parts.push({ text: delta.reasoning_content });
 
   for (const tc of delta?.tool_calls ?? []) {
     const idx = Number(tc.index ?? 0);

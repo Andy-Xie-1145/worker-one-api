@@ -211,6 +211,20 @@ supports none**: nothing is injected, and a caller that asks for one gets `400`.
   sent, and `served_service_tier` is what the upstream reported (recorded only
   when it differs from what billing used).
 
+**Reasoning effort (`reasoning_effort`)**: the caller's spelling is translated
+across dialects, and an explicit request always wins. Responses'
+`reasoning.effort` ⇄ chat's `reasoning_effort`; on Gemini channels it becomes
+`generationConfig.thinkingConfig.thinkingLevel`, clamped to the levels the model
+supports (asking lower lands on the lowest level — Gemini 4 cannot turn thinking
+off and rejects `minimal`; `xhigh` exists only on Hydrogen and Neon and drops to
+`high` elsewhere). Only when the caller says nothing does the channel config's
+`thinking_budget` apply (non-Gemini-4 only — it is deprecated on Gemini 4 and
+never sent there), and failing that, non-4 models default to the lowest level
+`LOW`. `includeThoughts` is sent only when the client explicitly asks for
+reasoning summaries (`reasoning.summary`) — summaries are billed as output
+tokens. Thinking text coming back from the upstream always travels through
+`reasoning_content`.
+
 ## Routing & fault tolerance
 
 - Priority layers, weighted random within a layer; failures walk to the next

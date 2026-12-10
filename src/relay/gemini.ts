@@ -1,4 +1,4 @@
-import { type Adaptor, type AdaptorContext, type ChatRequest, type StreamState, joinURL } from './adaptor';
+import { type Adaptor, type AdaptorContext, type ChatRequest, type StreamState, WANT_REASONING_SUMMARY, joinURL } from './adaptor';
 import type { Usage } from '../lib/billing';
 
 /** Google Gemini generateContent API <-> OpenAI chat-completions. */
@@ -22,27 +22,32 @@ export const geminiAdaptor: Adaptor = {
 
     /*
      * 思考（推理档位）。调用方说了算：reasoning_effort → thinkingLevel（见 thinkingOf）。
-     * 调用方没指定，才轮到渠道默认 config.thinking_budget；再没有，才看要不要「默认关」。
+     * 调用方没指定：Gemini 4 交给模型默认；其余才轮到渠道默认 config.thinking_budget，
+     * 再没有才看要不要「默认关」。
      *
      * 为什么调用方必须优先（2026-12-11 线上事故）：这里以前既不读 reasoning_effort，
      * 又给名字不含 pro 的模型强塞 thinkingBudget: 0——DSH 走 Responses 明确要 high 推理，
      * 实际发出去的却是「关掉思考」。要推理的请求被反着关了。
      *
-     * 「默认关」只留给非 4 系列：那是给字幕翻译定的（Gemini 3 系列默认 dynamic thinking，
-     * 思考 token 计进 candidatesTokenCount + thoughtsTokenCount，见 usageFrom；实测同一批字幕
-     * gpt-4o-mini 用 11.6s，gemini 要 22–36s，调用方 45s 就 abort）。**Pro 系列不自动关**：
-     * 它们的思考预算有下限，硬塞 0 会被上游直接 400。**Gemini 4 系列也不自动关**：
-     * 它们用 thinkingLevel 表达档位、关不掉思考，不传才是模型默认。要关就在渠道 config 里显式写。
+     * thinkingBudget 只对 Gemini 2.5 是正式支持的：官方说它在 Gemini 3 上已废弃、会间歇性
+     * 400，发给 Gemini 4 直接 400 INVALID_ARGUMENT。所以 **Gemini 4 一律不发它**（渠道里的
+     * thinking_budget 对这些模型不生效），「默认关」也不再用预算 0，改发最低档 LOW。
+     *
+     * 「默认关」只留给非 4 系列：那是给字幕翻译定的（思考 token 计进 candidatesTokenCount +
+     * thoughtsTokenCount，见 usageFrom；实测同一批字幕 gpt-4o-mini 用 11.6s，gemini 要
+     * 22–36s，调用方 45s 就 abort）。**Pro 系列不自动关**：硬塞 0 会被上游直接 400。
      */
     const effort = typeof req.reasoning_effort === 'string' ? req.reasoning_effort : undefined;
     const budget = ctx.config.thinking_budget;
     if (effort) {
       generationConfig.thinkingConfig = thinkingOf(effort, ctx.upstreamModel);
-    } else if (typeof budget === 'number') {
-      generationConfig.thinkingConfig = { thinkingBudget: budget };
-    } else if (!/pro/i.test(ctx.upstreamModel) && !GEMINI_4.test(ctx.upstreamModel)) {
-      generationConfig.thinkingConfig = { thinkingBudget: 0 };
+    } else if (!GEMINI_4.test(ctx.upstreamModel)) {
+      if (typeof budget === 'number') generationConfig.thinkingConfig = { thinkingBudget: budget };
+      else if (!/pro/i.test(ctx.upstreamModel)) generationConfig.thinkingConfig = { thinkingLevel: 'LOW' };
     }
+    // 客户端明确要了推理摘要（Responses 的 reasoning.summary）：Gemini 默认不回思考文本，要显式打开。
+    // 思考摘要按输出 token 计费，所以客户端没要就不带。
+    if ((req as any)[WANT_REASONING_SUMMARY]) generationConfig.thinkingConfig = { includeThoughts: true, ...generationConfig.thinkingConfig };
 
     const body: Record<string, any> = { contents };
     if (systemInstruction) body.systemInstruction = { parts: [{ text: systemInstruction }] };
@@ -89,8 +94,10 @@ export const geminiAdaptor: Adaptor = {
   convertResponse(json: any, ctx: AdaptorContext) {
     const usage = usageFrom(json?.usageMetadata);
     const candidate = json?.candidates?.[0];
-    const { text, toolCalls } = partsToOpenAI(candidate?.content?.parts ?? []);
+    const { text, toolCalls, thought } = partsToOpenAI(candidate?.content?.parts ?? []);
     const message: Record<string, any> = { role: 'assistant', content: text || null };
+    // 思考文本走中枢的推理通道（和 Anthropic 的 thinking、Responses 的摘要同一处），别丢。
+    if (thought) message.reasoning_content = thought;
     if (toolCalls.length) message.tool_calls = toolCalls;
 
     return {
@@ -116,10 +123,11 @@ export const geminiAdaptor: Adaptor = {
     }
     const base = { id: state.id, object: 'chat.completion.chunk', created: state.created, model: ctx.requestedModel };
     const candidate = json?.candidates?.[0];
-    const { text, toolCalls } = partsToOpenAI(candidate?.content?.parts ?? []);
+    const { text, toolCalls, thought } = partsToOpenAI(candidate?.content?.parts ?? []);
     const usage = json.usageMetadata ? usageFrom(json.usageMetadata) : undefined;
 
     const delta: Record<string, any> = {};
+    if (thought) delta.reasoning_content = thought;
     if (text) {
       state.textAcc += text;
       delta.content = text;
@@ -135,28 +143,38 @@ export const geminiAdaptor: Adaptor = {
 };
 
 const GEMINI_4 = /gemini-4/i;
-/** Gemini 4 系列：名字 → 支持的推理档位（从低到高）。它们关不掉思考，所以没有「预算 0」这种写法。 */
+/**
+ * 模型 → 支持的推理档位（从低到高；中枢一律用小写）。
+ * 来源：官方 Thinking 指南的「Supported thinking_level values and default configurations by model」
+ * https://docs.cloud.google.com/gemini/platform/models/capabilities/thinking
+ * Gemini 4 关不掉思考，也不认 minimal（发了直接 400）；xhigh 只有氢和氖有。
+ */
 const THINKING_LEVELS: Record<string, string[]> = {
   'gemini-4-hydrogen': ['low', 'medium', 'high', 'xhigh'],
   'gemini-4-neon': ['low', 'medium', 'high', 'xhigh'],
   'gemini-4-carbon': ['low', 'medium', 'high'],
   'gemini-4-argon': ['low', 'medium', 'high'],
+  'gemini-3.8-flash': ['low', 'medium', 'high'],
+  'gemini-3.1-pro': ['low', 'medium', 'high'],
 };
 const LEVEL_ORDER = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'];
 
 /**
  * 调用方的推理强度（OpenAI 的说法）→ Gemini 的 thinkingConfig。
  *
- * 表里的模型只发它支持的档位：要高了降一档（xhigh → high），要关降到最低档。
- * 表外的模型：low / medium / high 原样发（各家通用）；xhigh 保守降到 high；
- * 要关思考用老办法（预算 0）。
+ * 要的低过这个模型的下限就落到最低档（关不掉思考的模型上 none / minimal → low，
+ * 与 Google 自家 OpenAI 兼容层的对照一致）；要的高过上限就停在最高档（xhigh → high）。
+ * 表外的模型按 low / medium / high 处理——这三档各代通用。
+ *
+ * 取值写**大写**：generateContent 的 REST 枚举值是 LOW / MEDIUM / HIGH / XHIGH，
+ * 小写是 Interactions API 的写法（见氢的开发者指南）。
  */
 function thinkingOf(effort: string, model: string): Record<string, any> {
   const want = String(effort).toLowerCase();
-  const supported = Object.entries(THINKING_LEVELS).find(([name]) => model.toLowerCase().includes(name))?.[1];
-  if (!supported) return LEVEL_ORDER.indexOf(want) >= LEVEL_ORDER.indexOf('low') && want !== 'xhigh' ? { thinkingLevel: want } : want === 'xhigh' ? { thinkingLevel: 'high' } : { thinkingBudget: 0 };
+  const supported = Object.entries(THINKING_LEVELS).find(([name]) => model.toLowerCase().includes(name))?.[1] ?? ['low', 'medium', 'high'];
   const rank = (x: string) => LEVEL_ORDER.indexOf(x);
-  return { thinkingLevel: supported.find((l) => rank(l) >= rank(want)) ?? supported[supported.length - 1] };
+  const level = supported.find((l) => rank(l) >= rank(want)) ?? supported[supported.length - 1];
+  return { thinkingLevel: level.toUpperCase() };
 }
 
 function usageFrom(meta: any): Usage {
@@ -174,11 +192,14 @@ function usageFrom(meta: any): Usage {
   };
 }
 
-function partsToOpenAI(parts: any[]): { text: string; toolCalls: any[] } {
+function partsToOpenAI(parts: any[]): { text: string; toolCalls: any[]; thought: string } {
   let text = '';
+  let thought = '';
   const toolCalls: any[] = [];
   for (const part of parts) {
-    if (typeof part.text === 'string' && !part.thought) text += part.text;
+    // 带 thought 标记的部分是思考文本（客户端开了 includeThoughts 才会有），和正文分开走。
+    if (typeof part.text === 'string' && part.thought) thought += part.text;
+    else if (typeof part.text === 'string') text += part.text;
     else if (part.functionCall) {
       toolCalls.push({
         id: `call_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`,
@@ -187,7 +208,7 @@ function partsToOpenAI(parts: any[]): { text: string; toolCalls: any[] } {
       });
     }
   }
-  return { text, toolCalls };
+  return { text, toolCalls, thought };
 }
 
 function mapFinish(reason: string | undefined, hasTools: boolean): string {

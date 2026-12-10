@@ -180,6 +180,15 @@ tier hour minute weekday day month`；运算符：`+ - * / %`、比较、`&& || 
   `requested_service_tier` 是发出去的档位，`served_service_tier` 是上游报告的档位
   （与计费依据不同时才记）。
 
+**推理强度（`reasoning_effort`）**：客户端的说法在各方言之间翻译，调用方指定了就以调用方为准。
+Responses 的 `reasoning.effort` ⇄ chat 的 `reasoning_effort`；Gemini 渠道翻成
+`generationConfig.thinkingConfig.thinkingLevel`，只发该模型支持的档位：要低了落到最低档
+（Gemini 4 关不掉思考、也不认 `minimal`），`xhigh` 只有氢和氖有，其余降到 `high`。
+调用方没指定才轮到渠道 config 的 `thinking_budget`（只对非 4 系列生效——它在 Gemini 4 上
+已废弃，一律不发），再没有才是「非 4 系列默认最低档 `LOW`」。
+客户端明确要了推理摘要（`reasoning.summary`）才带 `includeThoughts`——思考摘要按输出
+token 计费，不默认开。上游回了思考文本，一律经 `reasoning_content` 回给客户端。
+
 ## 路由与容错
 
 - 优先级分层、层内加权随机；失败自动走向下一个候选渠道。

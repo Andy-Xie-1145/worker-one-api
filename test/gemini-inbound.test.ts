@@ -8,6 +8,8 @@ import {
   geminiToChatRequest, chatResponseToGemini, newGeminiEncoder, encodeGeminiChunk, finishGeminiStream,
 } from '../src/relay/gemini-inbound';
 import { geminiAdaptor } from '../src/relay/gemini';
+import { responsesToChatRequest } from '../src/relay/responses-inbound';
+import { WANT_REASONING_SUMMARY } from '../src/relay/adaptor';
 
 const tests: Array<[string, () => Promise<void> | void]> = [];
 const test = (name: string, fn: () => Promise<void> | void) => tests.push([name, fn]);
@@ -165,6 +167,7 @@ test('入站：thinkingConfig.thinkingLevel → reasoning_effort；thinkingBudge
   // 用 Gemini SDK 的客户端给的思考档位以前在读请求时就丢了（generationConfig 只认了四个字段）。
   const body = (thinkingConfig: object) => ({ contents: [{ role: 'user', parts: [{ text: 'hi' }] }], generationConfig: { thinkingConfig } });
   assert.equal(geminiToChatRequest(body({ thinkingLevel: 'high' }), 'gemini-4-hydrogen').reasoning_effort, 'high');
+  assert.equal(geminiToChatRequest(body({ thinkingLevel: 'HIGH' }), 'gemini-4-hydrogen').reasoning_effort, 'high', 'generateContent 的大写写法归一成小写');
   assert.equal(geminiToChatRequest(body({ thinking_budget: 0 }), 'gemini-4-hydrogen').reasoning_effort, 'minimal', 'snake_case 写法也认；预算 0 = 关思考');
   assert.equal(geminiToChatRequest(body({ thinkingBudget: -1 }), 'gemini-4-hydrogen').reasoning_effort, undefined, '动态预算 = 模型默认，不该变成一个档位');
   assert.equal(geminiToChatRequest({ contents: [{ role: 'user', parts: [{ text: 'hi' }] }] }, 'gemini-4-hydrogen').reasoning_effort, undefined);
@@ -176,41 +179,108 @@ const gctx = (config: object = {}) => ({
 });
 const thinkingOfRequest = (req: object, ctx = gctx()) => JSON.parse(geminiAdaptor.buildRequest({ model: 'm', messages: [{ role: 'user', content: 'hi' }], ...req } as any, ctx).body).generationConfig?.thinkingConfig;
 
+/*
+ * 档位表与大小写的依据（2026-12-12 核对官方文档）：
+ *   https://docs.cloud.google.com/gemini/platform/models/capabilities/thinking  各模型支持的 thinkingLevel 与默认值
+ *   https://docs.cloud.google.com/gemini/platform/models/guides/gemini-4-hydrogen  GenerateContent 上写大写 LOW/MEDIUM/HIGH/XHIGH
+ *   https://ai.google.dev/gemini-api/docs/openai  reasoning_effort → thinking_level 的官方对照（minimal → low）
+ */
 test('出站思考：调用方的 reasoning_effort → thinkingLevel，不再被「默认关思考」吃掉（2026-12-11 线上事故）', () => {
   // DSH 走 Responses 明确要 high：以前这里不读 reasoning_effort，还给名字不含 pro 的模型强塞 thinkingBudget: 0。
-  assert.deepEqual(thinkingOfRequest({ reasoning_effort: 'high' }), { thinkingLevel: 'high' });
-  assert.deepEqual(thinkingOfRequest({ reasoning_effort: 'HIGH' }), { thinkingLevel: 'high' }, '不分大小写');
-  assert.deepEqual(thinkingOfRequest({ reasoning_effort: 'high' }, gctx({ thinking_budget: 0 })), { thinkingLevel: 'high' }, '调用方说了算，压过渠道默认');
-  assert.deepEqual(thinkingOfRequest({ reasoning_effort: 'medium' }), { thinkingLevel: 'medium' });
-  assert.deepEqual(thinkingOfRequest({ reasoning_effort: 'low' }), { thinkingLevel: 'low' });
+  assert.deepEqual(thinkingOfRequest({ reasoning_effort: 'high' }), { thinkingLevel: 'HIGH' }, 'generateContent 的 REST 枚举值是大写');
+  assert.deepEqual(thinkingOfRequest({ reasoning_effort: 'HIGH' }), { thinkingLevel: 'HIGH' }, '不分大小写');
+  assert.deepEqual(thinkingOfRequest({ reasoning_effort: 'high' }, gctx({ thinking_budget: 0 })), { thinkingLevel: 'HIGH' }, '调用方说了算，压过渠道默认');
+  assert.deepEqual(thinkingOfRequest({ reasoning_effort: 'medium' }), { thinkingLevel: 'MEDIUM' });
+  assert.deepEqual(thinkingOfRequest({ reasoning_effort: 'low' }), { thinkingLevel: 'LOW' });
 });
 
-test('出站思考：xhigh 只给支持的模型，其余降到 high；none / minimal 在关不掉思考的模型上落到最低档', () => {
-  assert.deepEqual(thinkingOfRequest({ reasoning_effort: 'xhigh' }), { thinkingLevel: 'xhigh' }, '氢支持 xhigh');
+test('出站思考：xhigh 只给氢和氖，其余降到 high；none / minimal 在关不掉思考的模型上落到 low', () => {
+  assert.deepEqual(thinkingOfRequest({ reasoning_effort: 'xhigh' }), { thinkingLevel: 'XHIGH' }, '氢支持 xhigh');
   const on = (model: string, req: object) => thinkingOfRequest(req, { ...gctx(), upstreamModel: model });
-  assert.deepEqual(on('gemini-4-carbon', { reasoning_effort: 'xhigh' }), { thinkingLevel: 'high' }, '碳不支持 xhigh，降一档');
-  assert.deepEqual(on('gemini-4-argon', { reasoning_effort: 'xhigh' }), { thinkingLevel: 'high' });
-  assert.deepEqual(thinkingOfRequest({ reasoning_effort: 'minimal' }), { thinkingLevel: 'low' }, '氢关不掉思考，最低就是 low');
-  assert.deepEqual(thinkingOfRequest({ reasoning_effort: 'none' }), { thinkingLevel: 'low' });
-  // 表外的模型：low / medium / high 各家通用，原样发；xhigh 保守降档；关思考用老办法（预算 0）。
-  assert.deepEqual(on('gemini-3.8-flash', { reasoning_effort: 'medium' }), { thinkingLevel: 'medium' });
-  assert.deepEqual(on('gemini-3.8-flash', { reasoning_effort: 'xhigh' }), { thinkingLevel: 'high' });
-  assert.deepEqual(on('gemini-3.8-flash', { reasoning_effort: 'minimal' }), { thinkingBudget: 0 });
+  assert.deepEqual(on('gemini-4-neon', { reasoning_effort: 'xhigh' }), { thinkingLevel: 'XHIGH' });
+  assert.deepEqual(on('gemini-4-carbon', { reasoning_effort: 'xhigh' }), { thinkingLevel: 'HIGH' }, '碳不支持 xhigh，降一档');
+  assert.deepEqual(on('gemini-4-argon', { reasoning_effort: 'xhigh' }), { thinkingLevel: 'HIGH' });
+  assert.deepEqual(on('gemini-3.8-flash', { reasoning_effort: 'xhigh' }), { thinkingLevel: 'HIGH' });
+  // Gemini 4 关不掉思考、也不认 minimal（发了直接 400）——最低就是 low，Google 自家的对照表也是这么映的。
+  for (const m of ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'gemini-4-argon']) {
+    assert.deepEqual(on(m, { reasoning_effort: 'minimal' }), { thinkingLevel: 'LOW' }, m);
+    assert.deepEqual(on(m, { reasoning_effort: 'none' }), { thinkingLevel: 'LOW' }, m);
+  }
+  assert.deepEqual(on('gemini-3.8-flash', { reasoning_effort: 'minimal' }), { thinkingLevel: 'LOW' }, '3.8 Flash 也不认 minimal');
+  assert.deepEqual(on('some-future-model', { reasoning_effort: 'medium' }), { thinkingLevel: 'MEDIUM' }, '表外的模型按 low / medium / high 处理');
+  assert.deepEqual(on('some-future-model', { reasoning_effort: 'minimal' }), { thinkingLevel: 'LOW' }, '表外也不再用预算 0（那只在已下线的 2.5 上合法）');
 });
 
-test('出站思考：调用方没指定时——渠道 thinking_budget 优先；Gemini 4 系列交给模型默认，不再强关', () => {
-  assert.deepEqual(thinkingOfRequest({}, gctx({ thinking_budget: -1 })), { thinkingBudget: -1 }, '渠道显式配置仍然生效');
-  assert.deepEqual(thinkingOfRequest({}, gctx({ thinking_budget: 2048 })), { thinkingBudget: 2048 });
-  assert.equal(thinkingOfRequest({}), undefined, '氢：不传 = 模型默认（以前是 thinkingBudget: 0）');
-  const on = (model: string) => thinkingOfRequest({}, { ...gctx(), upstreamModel: model });
+test('出站思考：调用方没指定时——Gemini 4 交给模型默认且从不发 thinkingBudget；其余渠道 thinking_budget 优先，再没有才发最低档', () => {
+  // thinkingBudget 在 Gemini 4 上已废弃（Vertex 端点直接 400），所以渠道里的 thinking_budget 对它们不生效。
+  assert.equal(thinkingOfRequest({}), undefined, '氢：不传 = 模型默认');
+  assert.equal(thinkingOfRequest({}, gctx({ thinking_budget: -1 })), undefined);
+  assert.equal(thinkingOfRequest({}, gctx({ thinking_budget: 2048 })), undefined);
+  const on = (model: string, config: object = {}) => thinkingOfRequest({}, { ...gctx(), upstreamModel: model, config });
   assert.equal(on('gemini-4-neon'), undefined);
-  assert.deepEqual(on('gemini-3.8-flash'), { thinkingBudget: 0 }, '非 4 系列沿用「默认关」：那是给字幕翻译这类场景定的');
+  // 非 4 系列：渠道显式配置仍然生效。
+  assert.deepEqual(on('gemini-3.8-flash', { thinking_budget: -1 }), { thinkingBudget: -1 });
+  assert.deepEqual(on('gemini-3.8-flash', { thinking_budget: 2048 }), { thinkingBudget: 2048 });
+  // 「默认关」：预算 0 在 Gemini 3 上已废弃、会间歇性 400，改发最低档 LOW。
+  assert.deepEqual(on('gemini-3.8-flash'), { thinkingLevel: 'LOW' }, '非 4 系列沿用「默认关」：那是给字幕翻译这类场景定的');
   assert.equal(on('gemini-3.1-pro'), undefined, 'Pro 系列不自动关（预算有下限，塞 0 会被上游 400）');
 });
 
-test('往返：原生 Gemini 客户端给的 thinkingLevel，经中枢再发回 Gemini 不变', () => {
-  const chat = geminiToChatRequest({ contents: [{ role: 'user', parts: [{ text: 'hi' }] }], generationConfig: { thinkingConfig: { thinkingLevel: 'medium' } } }, 'gemini-4-hydrogen');
-  assert.equal(thinkingOfRequest({ reasoning_effort: chat.reasoning_effort })?.thinkingLevel, 'medium');
+test('往返：原生 Gemini 客户端给的 thinkingLevel（大写或小写），经中枢再发回 Gemini 不变', () => {
+  const body = (thinkingConfig: object) => ({ contents: [{ role: 'user', parts: [{ text: 'hi' }] }], generationConfig: { thinkingConfig } });
+  for (const given of ['HIGH', 'high']) {
+    const chat = geminiToChatRequest(body({ thinkingLevel: given }), 'gemini-4-hydrogen');
+    assert.equal(chat.reasoning_effort, 'high', '中枢一律小写（OpenAI 的说法）');
+    assert.deepEqual(thinkingOfRequest({ reasoning_effort: chat.reasoning_effort }), { thinkingLevel: 'HIGH' });
+  }
+});
+
+test('出站响应：带 thought 标记的思考文本 → reasoning_content（非流式和流式），不再被丢掉', () => {
+  // 中枢的推理文本统一走 reasoning_content（Anthropic 的 thinking、Responses 的摘要都在这儿），
+  // 以前只有 Gemini 把思考部分直接扔了——Responses 客户端因此永远收不到氢的推理过程。
+  const r = geminiAdaptor.convertResponse(
+    { candidates: [{ content: { parts: [{ text: '先想一下', thought: true }, { text: 'hi' }] }, finishReason: 'STOP' }] },
+    gctx(),
+  );
+  assert.equal(r.body.choices[0].message.content, 'hi');
+  assert.equal(r.body.choices[0].message.reasoning_content, '先想一下');
+  const plain = geminiAdaptor.convertResponse({ candidates: [{ content: { parts: [{ text: 'hi' }] } }] }, gctx());
+  assert.equal(plain.body.choices[0].message.reasoning_content, undefined, '没有思考文本就不带这个字段');
+
+  const raw = `data: {"candidates":[{"content":{"parts":[{"text":"先想一下","thought":true}]}}]}\n\n` +
+    `data: {"candidates":[{"content":{"parts":[{"text":"hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":3,"thoughtsTokenCount":5}}\n\n`;
+  const events = raw.split('\n\n').filter(Boolean).map((d) => ({ data: d.slice(6) }));
+  const first = geminiAdaptor.convertStreamEvent(events[0], gctx(), { id: 'c', created: 0, textAcc: '', promptTokens: 0 } as any);
+  assert.equal(first.chunks[0].choices[0].delta.reasoning_content, '先想一下');
+  assert.equal(first.chunks[0].choices[0].delta.content, undefined);
+  const second = geminiAdaptor.convertStreamEvent(events[1], gctx(), { id: 'c', created: 0, textAcc: '', promptTokens: 0 } as any);
+  assert.equal(second.chunks[0].choices[0].delta.content, 'hi');
+  assert.equal(second.chunks[0].choices[0].delta.reasoning_content, undefined);
+});
+
+test('出站请求：客户端明确要了推理摘要才打开 includeThoughts（思考摘要按输出 token 计费，不默认开）', () => {
+  const body = (extra: object) => JSON.parse(geminiAdaptor.buildRequest({ model: 'm', messages: [{ role: 'user', content: 'hi' }], ...extra } as any, gctx()).body);
+  assert.equal(body({ reasoning_effort: 'high' }).generationConfig.thinkingConfig.includeThoughts, undefined, '只要了强度、没要摘要：不开');
+  assert.deepEqual(body({ reasoning_effort: 'high', [WANT_REASONING_SUMMARY]: true }).generationConfig.thinkingConfig, { thinkingLevel: 'HIGH', includeThoughts: true });
+  assert.deepEqual(body({ [WANT_REASONING_SUMMARY]: true }).generationConfig.thinkingConfig, { includeThoughts: true }, '没指定强度也能只要摘要');
+});
+
+test('入站（Responses）：reasoning.summary 明确给了才标记「要推理摘要」；标记不会被展开或序列化带走', () => {
+  const want: any = responsesToChatRequest({ model: 'm', input: 'hi', reasoning: { effort: 'high', summary: 'auto' } });
+  assert.equal(want[WANT_REASONING_SUMMARY], true);
+  assert.equal(responsesToChatRequest({ model: 'm', input: 'hi', reasoning: { effort: 'high' } })[WANT_REASONING_SUMMARY], undefined);
+  assert.equal(responsesToChatRequest({ model: 'm', input: 'hi', reasoning: { effort: 'high', summary: null } })[WANT_REASONING_SUMMARY], undefined);
+  // 对象展开其实会带上符号键，靠的是出站请求体一律 JSON.stringify（它忽略符号键）——
+  // OpenAI 形状的出站是 `{ ...req, model }` 再序列化，这个标记不会变成上游眼里的未知参数。
+  assert.equal(JSON.stringify({ ...want }).includes('reasoning_summary'), false);
+});
+
+test('给原生 Gemini 客户端：中枢的推理文本编码成 thought 部分，不当正文吐', () => {
+  const enc = newGeminiEncoder();
+  const c = encodeGeminiChunk(enc, { choices: [{ delta: { content: 'a', reasoning_content: '先想' } }] }, 'm');
+  assert.deepEqual(JSON.parse(c.slice(6)).candidates[0].content.parts, [{ text: '先想', thought: true }, { text: 'a' }], '思考在前，正文在后');
+  const g = chatResponseToGemini({ choices: [{ message: { role: 'assistant', content: 'hi', reasoning_content: '先想' } }], usage: {} }, 'm');
+  assert.deepEqual(g.candidates[0].content.parts, [{ text: '先想', thought: true }, { text: 'hi' }]);
 });
 
 // ---------------------------------------------------------------- runner

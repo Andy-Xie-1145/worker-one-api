@@ -161,6 +161,58 @@ test('出站用量：cachedContentTokenCount → cached_tokens（缓存命中不
   assert.equal(bogus.usage.cached_tokens, 100, '缓存量不可能超过输入量');
 });
 
+test('入站：thinkingConfig.thinkingLevel → reasoning_effort；thinkingBudget: 0 → minimal；动态预算不产生档位', () => {
+  // 用 Gemini SDK 的客户端给的思考档位以前在读请求时就丢了（generationConfig 只认了四个字段）。
+  const body = (thinkingConfig: object) => ({ contents: [{ role: 'user', parts: [{ text: 'hi' }] }], generationConfig: { thinkingConfig } });
+  assert.equal(geminiToChatRequest(body({ thinkingLevel: 'high' }), 'gemini-4-hydrogen').reasoning_effort, 'high');
+  assert.equal(geminiToChatRequest(body({ thinking_budget: 0 }), 'gemini-4-hydrogen').reasoning_effort, 'minimal', 'snake_case 写法也认；预算 0 = 关思考');
+  assert.equal(geminiToChatRequest(body({ thinkingBudget: -1 }), 'gemini-4-hydrogen').reasoning_effort, undefined, '动态预算 = 模型默认，不该变成一个档位');
+  assert.equal(geminiToChatRequest({ contents: [{ role: 'user', parts: [{ text: 'hi' }] }] }, 'gemini-4-hydrogen').reasoning_effort, undefined);
+});
+
+const gctx = (config: object = {}) => ({
+  channel: { id: 1, type: 'gemini', key: 'k', status: 1, name: 'g', weight: 1, priority: 0, created_time: 0, test_time: 0, response_time: 0, base_url: 'https://g.test', balance: 0, models: '', used_quota: 0, model_mapping: '', config: '', system_prompt: '' } as any,
+  upstreamModel: 'gemini-4-hydrogen', requestedModel: 'gemini-4-hydrogen', mode: 'chat' as const, path: 'chat/completions', config,
+});
+const thinkingOfRequest = (req: object, ctx = gctx()) => JSON.parse(geminiAdaptor.buildRequest({ model: 'm', messages: [{ role: 'user', content: 'hi' }], ...req } as any, ctx).body).generationConfig?.thinkingConfig;
+
+test('出站思考：调用方的 reasoning_effort → thinkingLevel，不再被「默认关思考」吃掉（2026-12-11 线上事故）', () => {
+  // DSH 走 Responses 明确要 high：以前这里不读 reasoning_effort，还给名字不含 pro 的模型强塞 thinkingBudget: 0。
+  assert.deepEqual(thinkingOfRequest({ reasoning_effort: 'high' }), { thinkingLevel: 'high' });
+  assert.deepEqual(thinkingOfRequest({ reasoning_effort: 'HIGH' }), { thinkingLevel: 'high' }, '不分大小写');
+  assert.deepEqual(thinkingOfRequest({ reasoning_effort: 'high' }, gctx({ thinking_budget: 0 })), { thinkingLevel: 'high' }, '调用方说了算，压过渠道默认');
+  assert.deepEqual(thinkingOfRequest({ reasoning_effort: 'medium' }), { thinkingLevel: 'medium' });
+  assert.deepEqual(thinkingOfRequest({ reasoning_effort: 'low' }), { thinkingLevel: 'low' });
+});
+
+test('出站思考：xhigh 只给支持的模型，其余降到 high；none / minimal 在关不掉思考的模型上落到最低档', () => {
+  assert.deepEqual(thinkingOfRequest({ reasoning_effort: 'xhigh' }), { thinkingLevel: 'xhigh' }, '氢支持 xhigh');
+  const on = (model: string, req: object) => thinkingOfRequest(req, { ...gctx(), upstreamModel: model });
+  assert.deepEqual(on('gemini-4-carbon', { reasoning_effort: 'xhigh' }), { thinkingLevel: 'high' }, '碳不支持 xhigh，降一档');
+  assert.deepEqual(on('gemini-4-argon', { reasoning_effort: 'xhigh' }), { thinkingLevel: 'high' });
+  assert.deepEqual(thinkingOfRequest({ reasoning_effort: 'minimal' }), { thinkingLevel: 'low' }, '氢关不掉思考，最低就是 low');
+  assert.deepEqual(thinkingOfRequest({ reasoning_effort: 'none' }), { thinkingLevel: 'low' });
+  // 表外的模型：low / medium / high 各家通用，原样发；xhigh 保守降档；关思考用老办法（预算 0）。
+  assert.deepEqual(on('gemini-3.8-flash', { reasoning_effort: 'medium' }), { thinkingLevel: 'medium' });
+  assert.deepEqual(on('gemini-3.8-flash', { reasoning_effort: 'xhigh' }), { thinkingLevel: 'high' });
+  assert.deepEqual(on('gemini-3.8-flash', { reasoning_effort: 'minimal' }), { thinkingBudget: 0 });
+});
+
+test('出站思考：调用方没指定时——渠道 thinking_budget 优先；Gemini 4 系列交给模型默认，不再强关', () => {
+  assert.deepEqual(thinkingOfRequest({}, gctx({ thinking_budget: -1 })), { thinkingBudget: -1 }, '渠道显式配置仍然生效');
+  assert.deepEqual(thinkingOfRequest({}, gctx({ thinking_budget: 2048 })), { thinkingBudget: 2048 });
+  assert.equal(thinkingOfRequest({}), undefined, '氢：不传 = 模型默认（以前是 thinkingBudget: 0）');
+  const on = (model: string) => thinkingOfRequest({}, { ...gctx(), upstreamModel: model });
+  assert.equal(on('gemini-4-neon'), undefined);
+  assert.deepEqual(on('gemini-3.8-flash'), { thinkingBudget: 0 }, '非 4 系列沿用「默认关」：那是给字幕翻译这类场景定的');
+  assert.equal(on('gemini-3.1-pro'), undefined, 'Pro 系列不自动关（预算有下限，塞 0 会被上游 400）');
+});
+
+test('往返：原生 Gemini 客户端给的 thinkingLevel，经中枢再发回 Gemini 不变', () => {
+  const chat = geminiToChatRequest({ contents: [{ role: 'user', parts: [{ text: 'hi' }] }], generationConfig: { thinkingConfig: { thinkingLevel: 'medium' } } }, 'gemini-4-hydrogen');
+  assert.equal(thinkingOfRequest({ reasoning_effort: chat.reasoning_effort })?.thinkingLevel, 'medium');
+});
+
 // ---------------------------------------------------------------- runner
 
 let failed = 0;

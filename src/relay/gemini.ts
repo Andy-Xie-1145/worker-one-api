@@ -21,23 +21,26 @@ export const geminiAdaptor: Adaptor = {
     if (req.stop) generationConfig.stopSequences = Array.isArray(req.stop) ? req.stop : [req.stop];
 
     /*
-     * 默认关掉思考。
+     * 思考（推理档位）。调用方说了算：reasoning_effort → thinkingLevel（见 thinkingOf）。
+     * 调用方没指定，才轮到渠道默认 config.thinking_budget；再没有，才看要不要「默认关」。
      *
-     * Gemini 3 系列默认 dynamic thinking，思考 token 计进 candidatesTokenCount +
-     * thoughtsTokenCount（见下面的 usageFrom），既加钱又加延迟。实测同一批字幕：
-     * gpt-4o-mini 707in/966out 用 11.6s，gemini 851in/1035out 要 22–36s。而字幕
-     * 翻译一点也不需要推理——调用方 45s 就 abort，慢到那个份上等于不能用。
+     * 为什么调用方必须优先（2026-12-11 线上事故）：这里以前既不读 reasoning_effort，
+     * 又给名字不含 pro 的模型强塞 thinkingBudget: 0——DSH 走 Responses 明确要 high 推理，
+     * 实际发出去的却是「关掉思考」。要推理的请求被反着关了。
      *
-     * 渠道 config 写 {"thinking_budget": -1} 可以放开（-1 = 动态），写具体数字则是
-     * 给定预算，留给确实需要推理的渠道。
-     *
-     * **Pro 系列不自动关**：它们的思考预算有下限，硬塞 0 会被上游直接 400，
-     * 那就是把一个能用的模型改坏了。要关就在渠道 config 里显式写。
+     * 「默认关」只留给非 4 系列：那是给字幕翻译定的（Gemini 3 系列默认 dynamic thinking，
+     * 思考 token 计进 candidatesTokenCount + thoughtsTokenCount，见 usageFrom；实测同一批字幕
+     * gpt-4o-mini 用 11.6s，gemini 要 22–36s，调用方 45s 就 abort）。**Pro 系列不自动关**：
+     * 它们的思考预算有下限，硬塞 0 会被上游直接 400。**Gemini 4 系列也不自动关**：
+     * 它们用 thinkingLevel 表达档位、关不掉思考，不传才是模型默认。要关就在渠道 config 里显式写。
      */
+    const effort = typeof req.reasoning_effort === 'string' ? req.reasoning_effort : undefined;
     const budget = ctx.config.thinking_budget;
-    if (typeof budget === 'number') {
+    if (effort) {
+      generationConfig.thinkingConfig = thinkingOf(effort, ctx.upstreamModel);
+    } else if (typeof budget === 'number') {
       generationConfig.thinkingConfig = { thinkingBudget: budget };
-    } else if (!/pro/i.test(ctx.upstreamModel)) {
+    } else if (!/pro/i.test(ctx.upstreamModel) && !GEMINI_4.test(ctx.upstreamModel)) {
       generationConfig.thinkingConfig = { thinkingBudget: 0 };
     }
 
@@ -130,6 +133,31 @@ export const geminiAdaptor: Adaptor = {
     return { chunks: [{ ...base, choices: [{ index: 0, delta, finish_reason: finish }] }], usage };
   },
 };
+
+const GEMINI_4 = /gemini-4/i;
+/** Gemini 4 系列：名字 → 支持的推理档位（从低到高）。它们关不掉思考，所以没有「预算 0」这种写法。 */
+const THINKING_LEVELS: Record<string, string[]> = {
+  'gemini-4-hydrogen': ['low', 'medium', 'high', 'xhigh'],
+  'gemini-4-neon': ['low', 'medium', 'high', 'xhigh'],
+  'gemini-4-carbon': ['low', 'medium', 'high'],
+  'gemini-4-argon': ['low', 'medium', 'high'],
+};
+const LEVEL_ORDER = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'];
+
+/**
+ * 调用方的推理强度（OpenAI 的说法）→ Gemini 的 thinkingConfig。
+ *
+ * 表里的模型只发它支持的档位：要高了降一档（xhigh → high），要关降到最低档。
+ * 表外的模型：low / medium / high 原样发（各家通用）；xhigh 保守降到 high；
+ * 要关思考用老办法（预算 0）。
+ */
+function thinkingOf(effort: string, model: string): Record<string, any> {
+  const want = String(effort).toLowerCase();
+  const supported = Object.entries(THINKING_LEVELS).find(([name]) => model.toLowerCase().includes(name))?.[1];
+  if (!supported) return LEVEL_ORDER.indexOf(want) >= LEVEL_ORDER.indexOf('low') && want !== 'xhigh' ? { thinkingLevel: want } : want === 'xhigh' ? { thinkingLevel: 'high' } : { thinkingBudget: 0 };
+  const rank = (x: string) => LEVEL_ORDER.indexOf(x);
+  return { thinkingLevel: supported.find((l) => rank(l) >= rank(want)) ?? supported[supported.length - 1] };
+}
 
 function usageFrom(meta: any): Usage {
   const prompt = meta?.promptTokenCount ?? 0;

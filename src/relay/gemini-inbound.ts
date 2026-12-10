@@ -92,6 +92,14 @@ export function geminiToChatRequest(raw: any, model: string): ChatRequest {
     if (gc.temperature !== undefined) req.temperature = gc.temperature;
     if (gc.topP !== undefined || gc.top_p !== undefined) req.top_p = gc.topP ?? gc.top_p;
     if (gc.stopSequences || gc.stop_sequences) req.stop = gc.stopSequences ?? gc.stop_sequences;
+    // 思考档位：Gemini 的 thinkingLevel 和中枢的 reasoning_effort 是同一组说法（low / medium / high / …）；
+    // thinkingBudget: 0 = 关思考 → minimal。不映射的话，用 Gemini SDK 的客户端要的档位在读请求时就丢了。
+    const tc = gc.thinkingConfig ?? gc.thinking_config;
+    if (tc) {
+      const level = tc.thinkingLevel ?? tc.thinking_level;
+      if (typeof level === 'string' && level) req.reasoning_effort = level;
+      else if (Number(tc.thinkingBudget ?? tc.thinking_budget) === 0) req.reasoning_effort = 'minimal';
+    }
   }
 
   // Gemini 的 functionDeclarations 本来就是扁平形状，套回中枢的嵌套结构即可。

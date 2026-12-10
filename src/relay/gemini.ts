@@ -135,7 +135,15 @@ function usageFrom(meta: any): Usage {
   const prompt = meta?.promptTokenCount ?? 0;
   // Gemini reports thoughts separately; bill them as output.
   const completion = (meta?.candidatesTokenCount ?? 0) + (meta?.thoughtsTokenCount ?? 0);
-  return { prompt_tokens: prompt, completion_tokens: completion, total_tokens: prompt + completion };
+  // promptTokenCount **包含**缓存命中的部分（cachedContentTokenCount）；计费公式按「普通输入 = prompt − cached」
+  // 拆桶。不读它 = 命中的 token 被按全价记（2026-12-11 线上实测：HPD 命中 27,818，账本记成 0）。
+  const cached = Math.min(Number(meta?.cachedContentTokenCount ?? 0) || 0, prompt);
+  return {
+    prompt_tokens: prompt,
+    completion_tokens: completion,
+    total_tokens: prompt + completion,
+    ...(cached > 0 ? { cached_tokens: cached } : {}),
+  };
 }
 
 function partsToOpenAI(parts: any[]): { text: string; toolCalls: any[] } {

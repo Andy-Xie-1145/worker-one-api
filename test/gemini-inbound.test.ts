@@ -143,6 +143,24 @@ test('出站：response_format → responseMimeType/responseSchema，tool_choice
   assert.deepEqual(none.toolConfig, { functionCallingConfig: { mode: 'NONE' } });
 });
 
+test('出站用量：cachedContentTokenCount → cached_tokens（缓存命中不能丢）；没报就不带；越界截到输入量', () => {
+  const ctx = { channel: { type: 'gemini' }, requestedModel: 'gemini-4-hydrogen' } as any;
+  // 2026-12-11 线上实测：HPD 报 30,267 输入里 27,818 命中缓存（只收 0.048，没缓存是 0.374），
+  // 网关却记成 cached_tokens=0——promptTokenCount 包含缓存部分，不读它 = 命中的 token 全按全价记。
+  const hit = geminiAdaptor.convertResponse(
+    { candidates: [{ content: { parts: [{ text: 'hi' }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 30267, candidatesTokenCount: 38, cachedContentTokenCount: 27818, totalTokenCount: 30305 } },
+    ctx,
+  );
+  assert.deepEqual(hit.usage, { prompt_tokens: 30267, completion_tokens: 38, total_tokens: 30305, cached_tokens: 27818 });
+  assert.equal(hit.body.usage.cached_tokens, 27818, '回给客户端的用量里也要有');
+
+  const miss = geminiAdaptor.convertResponse({ candidates: [], usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 1 } }, ctx);
+  assert.deepEqual(miss.usage, { prompt_tokens: 10, completion_tokens: 1, total_tokens: 11 }, '上游没报缓存就不带这个字段（缺字段和 0 是两种结论）');
+
+  const bogus = geminiAdaptor.convertResponse({ candidates: [], usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 1, cachedContentTokenCount: 500 } }, ctx);
+  assert.equal(bogus.usage.cached_tokens, 100, '缓存量不可能超过输入量');
+});
+
 // ---------------------------------------------------------------- runner
 
 let failed = 0;

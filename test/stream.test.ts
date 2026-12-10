@@ -144,6 +144,14 @@ test('gemini: converts candidates and counts thoughts as output tokens', async (
   assert.equal(chunks.at(-1).choices[0].finish_reason, 'stop');
 });
 
+test('gemini: stream usage keeps cachedContentTokenCount as cached_tokens', async () => {
+  // 2026-12-11 线上实测：HPD 的流式响应报了缓存命中，出站适配器没读，账本按全价记。
+  const raw = `data: {"candidates":[{"content":{"parts":[{"text":"hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":30267,"candidatesTokenCount":38,"cachedContentTokenCount":27818}}\n\n`;
+  const { usage } = await run(geminiAdaptor, raw, 'gemini-4-hydrogen');
+  assert.equal(usage.cached_tokens, 27818);
+  assert.equal(usage.prompt_tokens, 30267);
+});
+
 test('gemini: builds a streaming URL with the sse alt and safety overrides', () => {
   const built = geminiAdaptor.buildRequest({ model: 'm', messages: [{ role: 'user', content: 'hi' }], stream: true }, ctx('gemini-2.5-pro'));
   assert.ok(built.url.endsWith('/v1beta/models/up-model:streamGenerateContent?alt=sse'), built.url);

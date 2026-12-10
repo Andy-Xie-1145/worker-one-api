@@ -188,6 +188,10 @@ supports none**: nothing is injected, and a caller that asks for one gets `400`.
 }
 ```
 
+- The admin UI edits all of this: channel → edit → the **Service tiers** panel
+  (per-model tier checkboxes, the default tier, force, and the billing basis).
+  It is merged into the JSON above on save and leaves other keys alone; an
+  untouched panel never rewrites the config.
 - `tiers` are the allowed tiers; `default` is injected when the caller doesn't
   ask; `force` pins the model to `default` and rejects any other request. A
   channel that won't serve the requested tier is skipped in favour of the next

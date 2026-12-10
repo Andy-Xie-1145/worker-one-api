@@ -107,7 +107,7 @@ const QUOTA_PER_USD = 500000;
  * 所以页面每隔几分钟、以及每次切回标签页/获得焦点时，都跟 /api/status 对一次构建号：
  * 不一致先自动重载一次，重载后还不一致就挂横幅让人硬刷新，绝不带着旧逻辑继续跑。
  */
-const SPA_BUILD = '2026-12-08.1';
+const SPA_BUILD = '2026-12-11.1';
 const usd = (q) => '$' + (Number(q || 0) / QUOTA_PER_USD).toFixed(4);
 const num = (s) => { const n = Number(s); return Number.isFinite(n) ? n : 0; };
 const ts = (t) => (!t || t < 0) ? '—' : new Date(t * 1000).toLocaleString('zh-CN', { hour12: false });
@@ -696,6 +696,188 @@ function priceRowsHtml(ch) {
   }).join('');
 }
 
+// @tier-ui-begin —— 渠道表单的「服务档位」面板。test/tier-ui 会把这一段抽出来在 Node 里跑：除 wireTiers 外不碰 DOM。
+/** 各渠道类型在面板里给出的常用档位：[档位名, 文案]。不涉及的类型（决策接口等）返回空，面板不出。 */
+const tierOptionsOf = (type) =>
+  type === 'gemini' ? [['default', '标准'], ['flex', 'flex'], ['priority', 'priority']]
+  : type === 'anthropic' ? [['default', '标准'], ['fast', 'fast']]
+  : ['openai', 'openai-responses', 'azure'].includes(type) ? [['default', '标准'], ['flex', 'flex'], ['fast', 'fast'], ['ultrafast', 'ultrafast']]
+  : [];
+/** 「其他」档位文本 → 档位名数组（逗号或空白分隔，去空白、去重）。 */
+const splitTiers = (text) => [...new Set(String(text || '').split(/[,\s，]+/).map((s) => s.trim()).filter(Boolean))];
+const isName = (v) => typeof v === 'string' && v.trim().length > 0;
+const ruleTiersOf = (row) => [...new Set([...row.tiers, ...splitTiers(row.other)])];
+
+/** 渠道 config（JSON 文本）里已有的服务档位设置 → { rules: { 模型: {tiers, default?, force?} }, billing }。坏 JSON / 坏规则按没配（保存入口会拦，这里只是读出来展示）。 */
+const tierSettingsFromConfig = (configText) => {
+  let cfg;
+  try { cfg = configText && configText.trim() ? JSON.parse(configText) : {}; } catch { cfg = {}; }
+  if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) return { rules: {}, billing: '' };
+  const rules = {};
+  const raw = cfg.service_tier;
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const names = (list) => (Array.isArray(list) ? list.map((s) => String(s).trim()).filter(Boolean) : []);
+    for (const [model, value] of Object.entries(raw)) {
+      const short = typeof value === 'string' ? value.trim() : '';
+      const list = value && typeof value === 'object' && !Array.isArray(value) ? names(value.tiers) : [];
+      // 简写「flex」= {tiers:[flex], default:flex}；对象写法至少要有一个档位名。
+      const r = short ? { tiers: [short], default: short }
+        : list.length ? { tiers: list, ...(isName(value.default) ? { default: value.default } : {}), ...(value.force === true ? { force: true } : {}) }
+          : null;
+      if (r) rules[model] = r;
+    }
+  }
+  return { rules, billing: cfg.service_tier_billing === 'served' ? 'served' : '' };
+};
+
+/** 面板一行的编辑状态：常用档位按勾选（tiers），其余名字放「其他」文本（other）；def = 不指定时用的档位（空 = 不注入）。 */
+const tierRowFromRule = (rule, options) => {
+  const names = options.map((o) => o[0]);
+  const tiers = Array.isArray(rule?.tiers) ? rule.tiers : [];
+  return { on: tiers.length > 0, tiers: names.filter((n) => tiers.includes(n)), other: tiers.filter((t) => !names.includes(t)).join(', '), def: rule?.default || '', force: rule?.force === true };
+};
+
+/** 一行状态 → 保存的规则。启用的行必须自洽，否则抛给人看的错。 */
+const ruleFromRow = (row, model) => {
+  const tiers = ruleTiersOf(row);
+  if (!tiers.length) throw new Error(`模型 ${model} 启用了服务档位，但一个档位都没勾（不想用就取消该行的勾选）`);
+  if (row.def && !tiers.includes(row.def)) throw new Error(`模型 ${model} 的默认档位「${row.def}」不在它允许的档位里`);
+  if (row.force && !row.def) throw new Error(`模型 ${model} 勾了「强制」，要先选「不指定时用」哪个档位（强制的就是它）`);
+  return { tiers, ...(row.def ? { default: row.def } : {}), ...(row.force ? { force: true } : {}) };
+};
+/** 宽松版：只收启用的行，不校验（换渠道类型、重画时保持编辑中状态用）。 */
+const rulesFromRows = (rows) => Object.fromEntries(Object.entries(rows).filter(([, r]) => r.on).map(([m, r]) => [m, { tiers: ruleTiersOf(r), ...(r.def ? { default: r.def } : {}), ...(r.force ? { force: true } : {}) }]));
+
+const applyTierEvent = (rows, model, kind, value) => {
+  const row = (rows[model] = rows[model] || { on: false, tiers: [], other: '', def: '', force: false });
+  if (kind === 'on') row.on = !!value;
+  else if (kind === 'tier') row.tiers = value[1] ? [...new Set([...row.tiers, value[0]])] : row.tiers.filter((t) => t !== value[0]);
+  else if (kind === 'other') row.other = String(value);
+  else if (kind === 'def') row.def = String(value || '');
+  else if (kind === 'force') row.force = !!value;
+  return row;
+};
+/** 允许的档位变了之后，默认档位若已不在清单里就清掉。 */
+const pruneDefault = (row) => { if (row.def && !ruleTiersOf(row).includes(row.def)) row.def = ''; return row; };
+
+/** 判断「面板改没改」用的规范化形态：档位排序、模型排序，去掉空值。 */
+const canonicalTierSettings = (s) => ({
+  billing: s.billing || '',
+  rules: Object.keys(s.rules || {}).sort().reduce((o, m) => {
+    const r = s.rules[m];
+    o[m] = { tiers: [...r.tiers].sort(), ...(r.default ? { default: r.default } : {}), ...(r.force ? { force: true } : {}) };
+    return o;
+  }, {}),
+});
+
+/** 把面板设置写回渠道 config 文本：其余键原样保留；没有规则就删掉 service_tier；整个 config 空了返回 ''。 */
+const withTierSettings = (configText, settings) => {
+  let cfg;
+  const t = String(configText || '').trim();
+  try { cfg = t ? JSON.parse(t) : {}; } catch { throw new Error('渠道额外配置不是合法 JSON'); }
+  if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) throw new Error('渠道额外配置必须是一个 JSON 对象');
+  if (settings.rules && Object.keys(settings.rules).length) cfg.service_tier = settings.rules; else delete cfg.service_tier;
+  if (settings.billing) cfg.service_tier_billing = settings.billing; else delete cfg.service_tier_billing;
+  return Object.keys(cfg).length ? JSON.stringify(cfg) : '';
+};
+
+/** 保存时从面板收口：只收启用的行；有不自洽的行直接抛错，不让人存出一份请求期才发现坏掉的配置。 */
+const readTierSettings = (dlg, type) => {
+  if (!tierOptionsOf(type).length || !dlg._tierRows) return { rules: {}, billing: '' };
+  const rules = {};
+  for (const [m, row] of Object.entries(dlg._tierRows)) if (row.on) rules[m] = ruleFromRow(row, m);
+  return { rules, billing: dlg._tierBilling || '' };
+};
+
+/** 面板要出行的模型 = 渠道「模型列表」里填的 ∪ 已启用的行（从列表里删掉的模型，它的行留着让人取消）。 */
+const tierModelsOf = (dlg) => [...new Set([
+  ...String(val(dlg, 'models') || '').split(/[,\n]/).map((s) => s.trim()).filter(Boolean),
+  ...Object.keys(dlg._tierRows).filter((m) => dlg._tierRows[m].on),
+])];
+
+const defaultSelectHtml = (row) => `<select data-std style="width:auto"${row.on ? '' : ' disabled'}><option value="">不注入</option>${ruleTiersOf(row).map((t) => `<option value="${esc(t)}"${row.def === t ? ' selected' : ''}>${esc(t)}</option>`).join('')}</select>`;
+const tierRowHtml = (model, row, options) => {
+  const lock = row.on ? '' : ' disabled';
+  const box = (label, attrs, extra) => `<label style="margin:0;display:inline-flex;align-items:center;gap:4px"><input type="checkbox" ${attrs} style="width:auto"${extra}${lock}> ${label}</label>`;
+  return `<div data-stm="${esc(model)}" style="display:flex;flex-wrap:wrap;gap:4px 14px;align-items:center;margin:3px 0;padding:5px 8px;border-radius:6px${row.on ? ';background:var(--bg)' : ''}">
+    <label style="margin:0;display:flex;align-items:center;gap:6px;min-width:190px"><input type="checkbox" data-ste style="width:auto"${row.on ? ' checked' : ''}> <span class="mono">${esc(model)}</span></label>
+    <span style="display:inline-flex;gap:2px 14px;flex-wrap:wrap">${options.map(([n, label]) => box(label, `data-stt="${n}"`, row.tiers.includes(n) ? ' checked' : '')).join('')}</span>
+    <label style="margin:0;display:inline-flex;align-items:center;gap:4px">其他 <input data-stc placeholder="自定义档位，逗号分隔" value="${esc(row.other)}" style="width:160px"${lock}></label>
+    <label style="margin:0;display:inline-flex;align-items:center;gap:4px">不指定时用 ${defaultSelectHtml(row)}</label>
+    ${box('强制', 'data-stf title="调用方指定的档位必须和「不指定时用」的一致，否则网关回 400"', row.force ? ' checked' : '')}
+  </div>`;
+};
+const tierRowsHtml = (models, getRow, options) => models.map((m) => tierRowHtml(m, getRow(m), options)).join('');
+
+const tierPanelInner = (type) => tierOptionsOf(type).length ? `
+    <label>服务档位（可选：逐模型声明支持哪些档位。<b>没勾的模型 = 不支持任何档位</b>，调用方指定会被网关 400 拒绝）</label>
+    <div id="tierPanel">
+      <div id="tierRows" style="border:1px solid var(--border);border-radius:8px;padding:6px;max-height:320px;overflow:auto"></div>
+      <div class="row" style="margin-top:8px"><span class="muted">计费口径</span>
+        <select id="stBilling" style="width:auto">
+          <option value="">按发出去的档位（HPD 这类按请求参数收费、回显不可信的上游）</option>
+          <option value="served">按上游实际报告的档位（直连官方、会降级的上游）</option>
+        </select></div>
+    </div>` : `
+    <label>服务档位</label><p class="muted" style="margin:0">当前渠道类型不涉及服务档位。</p>`;
+
+/**
+ * 接线：状态存在 dlg._tierRows / dlg._tierBilling，事件只改状态再重画；
+ * 保存时和打开时的设置（dlg._tierInit）比对，改过了才写回 config——没动面板就不碰手写的 JSON。
+ */
+const wireTiers = (dlg, ch) => {
+  const box = dlg.querySelector('#tierBox');
+  if (!box) return;
+  const init = tierSettingsFromConfig(ch.config || '');
+  dlg._tierInit = JSON.stringify(canonicalTierSettings(init));
+  dlg._tierBilling = init.billing;
+  dlg._tierRows = {};
+  const render = () => {
+    const rowsEl = dlg.querySelector('#tierRows');
+    if (!rowsEl) return;
+    const options = tierOptionsOf(val(dlg, 'type'));
+    rowsEl.innerHTML = tierRowsHtml(tierModelsOf(dlg), (m) => (dlg._tierRows[m] ||= tierRowFromRule(init.rules[m], options)), options);
+  };
+  box.addEventListener('change', (e) => {
+    const t = e.target;
+    if (t.id === 'stBilling') { dlg._tierBilling = t.value; return; }
+    const m = t.closest('[data-stm]')?.dataset.stm;
+    if (!m) return;
+    if (t.hasAttribute('data-ste')) applyTierEvent(dlg._tierRows, m, 'on', t.checked);
+    else if (t.hasAttribute('data-stt')) pruneDefault(applyTierEvent(dlg._tierRows, m, 'tier', [t.getAttribute('data-stt'), t.checked]));
+    else if (t.hasAttribute('data-std')) applyTierEvent(dlg._tierRows, m, 'def', t.value);
+    else if (t.hasAttribute('data-stf')) applyTierEvent(dlg._tierRows, m, 'force', t.checked);
+    else return;
+    render();
+  });
+  // 「其他」是边输入边生效的：只换这一行的「不指定时用」下拉，不整行重画（否则输入框会失焦）。
+  box.addEventListener('input', (e) => {
+    const t = e.target;
+    if (!t.hasAttribute('data-stc')) return;
+    const rowEl = t.closest('[data-stm]');
+    if (!rowEl) return;
+    const row = pruneDefault(applyTierEvent(dlg._tierRows, rowEl.dataset.stm, 'other', t.value));
+    const sel = rowEl.querySelector('select[data-std]');
+    if (sel) sel.outerHTML = defaultSelectHtml(row);
+  });
+  dlg.querySelector('#models')?.addEventListener('input', render);
+  // 渠道类型变了：常用档位清单跟着变，按新清单把已勾的档位重新归类（常用的勾上，其余落进「其他」）。
+  dlg.querySelector('#type')?.addEventListener('change', () => {
+    const options = tierOptionsOf(val(dlg, 'type'));
+    const kept = rulesFromRows(dlg._tierRows);
+    dlg._tierRows = {};
+    for (const [m, r] of Object.entries(kept)) dlg._tierRows[m] = tierRowFromRule(r, options);
+    box.innerHTML = tierPanelInner(val(dlg, 'type'));
+    const bill = box.querySelector('#stBilling');
+    if (bill) bill.value = dlg._tierBilling || '';
+    render();
+  });
+  const bill = dlg.querySelector('#stBilling');
+  if (bill) bill.value = init.billing;
+  render();
+};
+// @tier-ui-end
+
 async function pageChannels(view) {
   const [rows, meta] = await Promise.all([api('/channels'), api('/channels/meta')]);
   const STATUS = { 1: ['启用', 'ok'], 2: ['手动禁用', 'err'], 3: ['自动禁用', 'warn'] };
@@ -751,6 +933,7 @@ async function pageChannels(view) {
       ${priceRowsHtml(ch)}
     </div>
     <p class="muted" style="margin:4px 0 0">值可填<b>数字或费率表达式</b>；「读/写」列留空 = 该分量按其默认规则计（读继承输入价、写按输入价或渠道写价）。全部不勾 = 无渠道覆盖。</p>
+    <div id="tierBox">${tierPanelInner(ch.type || meta.adaptors[0]?.name)}</div>
     <label>渠道额外配置 JSON（可选，如 {"api_version":"2024-10-21"}）</label><textarea id="config">${esc(ch.config || '')}</textarea>
     <label style="display:flex;align-items:center;gap:6px;margin-top:10px"><input type="checkbox" id="decisions" style="width:auto"> 此渠道承载决策接口（客户端 <code>POST /v1/decisions</code>）</label>
     <input id="decisions_path" placeholder="出站路径，默认 alpha/decisions（如 decide、systemone）">
@@ -902,6 +1085,7 @@ async function pageChannels(view) {
         row.querySelectorAll('[data-pcf]').forEach((inp) => { inp.disabled = !cb.checked; });
       });
     }
+    wireTiers(dlg, ch);
   };
 
   const collect = (dlg, origPc) => {
@@ -917,6 +1101,9 @@ async function pageChannels(view) {
       model_mapping: pairsToModelMapping(val(dlg, 'model_mapping')), config: val(dlg, 'config').trim(),
       system_prompt: val(dlg, 'system_prompt'),
     };
+    // 服务档位面板：和打开时比对，改过了才写回 config（没动面板就不碰手写的 JSON）。
+    const tiersNow = readTierSettings(dlg, body.type);
+    if (JSON.stringify(canonicalTierSettings(tiersNow)) !== dlg._tierInit) body.config = withTierSettings(body.config, tiersNow);
     // 价格覆盖（GUI 勾选行）：有勾选 = 整包提交；全不勾但原本有覆盖 = {}（清空）；
     // 原本无覆盖且无勾选 = 不带字段（不修改）。
     const pc = {};

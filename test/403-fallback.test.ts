@@ -553,6 +553,57 @@ test('4 个渠道全 5xx：仍只尝试前 3 个（RetryTimes 只对 403 放宽�
   assert.deepEqual(calls, ['a.test', 'b.test', 'c.test'], '5xx 仍受 RetryTimes=3 限制，不因本特性放宽');
 });
 
+/* -------------------------- retry_on_400：特定渠道的 400 按 5xx 处理 */
+
+test('retry_on_400 渠道的 400：换到 B 继续；渠道保持启用、不写软熔断、失败照记', async () => {
+  // Google 官方免费层级对不受支持的地区回 400 FAILED_PRECONDITION「User location is not
+  // supported」——是渠道所在位置的问题，不是请求的问题，同一条请求交给 B 就能处理。
+  const w = makeWorld();
+  w.channels[0].config = '{"retry_on_400": true}';
+  const { res, calls } = await call(w, [
+    { status: 400, body: err('User location is not supported for the API use.') },
+    { status: 200, body: ok(MODEL) },
+  ]);
+  assert.equal(res.status, 200, 'A 的 400 之后应由 B 顶上');
+  assert.deepEqual(calls, ['a.test', 'b.test'], '必须先试高优先级的 A，被拒后才轮到 B');
+  assert.equal(res.headers.get('X-OneAPI-Channel'), '7');
+  assert.equal(w.channels[0].status, 1, '400 不得禁用渠道 A');
+  assert.equal(await w.kv._has(deny403Key(6, MODEL, 'UNKNOWN')), false, '400 不进 403 软熔断');
+  assert.equal(w.events.some((binds) => binds.includes(6) && binds.includes(400)), true, '这次失败仍要记进 relay_events，健康页才看得见它在被拒');
+});
+
+test('retry_on_400 的 400 和 5xx 一样占 RetryTimes 配额：四个渠道全 400 也只试前 3 个', async () => {
+  const w = fourChannelWorld();
+  for (const ch of w.channels) ch.config = '{"retry_on_400": true}';
+  const { res, calls } = await call(w, [
+    { status: 400, body: err('a') },
+    { status: 400, body: err('b') },
+    { status: 400, body: err('c') },
+    { status: 400, body: err('d') },
+  ]);
+  assert.equal(res.status, 400, '全都被拒时，最后的 400 原样交给客户端');
+  assert.deepEqual(calls, ['a.test', 'b.test', 'c.test'], '和 5xx 一样受 RetryTimes=3 限制，不是配额外的换渠道');
+});
+
+test('retry_on_400 只管 400：开了开关的渠道回 404 仍立刻停止', async () => {
+  const w = makeWorld();
+  w.channels[0].config = '{"retry_on_400": true}';
+  const { res, calls } = await call(w, [{ status: 404, body: err('not found') }]);
+  assert.equal(res.status, 404);
+  assert.deepEqual(calls, ['a.test'], '其它 4xx 仍是调用方的错，不触发回退');
+});
+
+test('retry_on_400 渠道是唯一渠道时的 400：没有下一个可换，原样交给客户端并全额退款', async () => {
+  const w = makeWorld();
+  w.channels[0].config = '{"retry_on_400": true}';
+  w.abilities = w.abilities.filter((a) => a.channel_id === 6);
+  w.channels = w.channels.filter((c) => c.id === 6);
+  const { res, calls } = await call(w, [{ status: 400, body: err('bad request') }]);
+  assert.equal(res.status, 400);
+  assert.deepEqual(calls, ['a.test']);
+  assert.equal(net(w), 0, '失败的请求要全额退款');
+});
+
 let failed = 0;
 for (const [name, fn] of tests) {
   try {

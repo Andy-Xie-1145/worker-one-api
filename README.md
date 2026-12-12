@@ -237,6 +237,11 @@ tokens. Thinking text coming back from the upstream always travels through
 - `401` auto-disables the channel; `403` soft-circuit-breaks the
   channel×model×colo triple for 30 min and retries elsewhere; `429` enters an
   escalating cooldown; `408`/`5xx` retry.
+- Other 4xx (`400`/`404`…) are treated as the caller's fault and stop at once. The one
+  exception is a channel that declares `{"retry_on_400": true}` in its config: its `400`
+  is handled like a `5xx` — the gateway walks to the next channel, spending retry budget
+  the same way (for upstreams such as Google's free tier, which answers 400 for
+  unsupported locations).
 - Three-tier upstream timeouts: headers 60s, stream idle 300s, non-stream body
   600s — **no total-duration cap on streams**. Healthy long streams are never
   cut; if an upstream omits `finish_reason`, the gateway synthesizes the

@@ -780,6 +780,17 @@ async function handleRelay(
       quotaAttempts++; // 429 占配额：冷却重试是有限次退避，不是无限换渠道
     }
     /*
+     * 特判：config 声明了 retry_on_400 的渠道，它的 400 按 5xx 处理——换下一个渠道、占重试配额。
+     *
+     * 为什么需要（2026-12-13 实测）：Google 官方接口对不受支持的地区回的是
+     * 400 FAILED_PRECONDITION「User location is not supported for the API use」——
+     * 是渠道所在位置的问题，不是请求的问题，同一条请求交给别的渠道就能处理，
+     * 而下面的默认规则会把它当成调用方的错、立刻终止。
+     *
+     * 只对 400、只对声明了这个开关的渠道生效；没声明的渠道和其它 4xx（404 等）照旧立刻停止。
+     */
+    else if (result.status === 400 && parseConfig(channel).retry_on_400 === true) quotaAttempts++;
+    /*
      * 其余 4xx（400/404…）是调用方的错，换渠道无济于事，立刻停止（无需占配额，
      * 循环马上就要退出了）。
      */

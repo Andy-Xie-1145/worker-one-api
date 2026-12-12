@@ -237,11 +237,6 @@ tokens. Thinking text coming back from the upstream always travels through
 - `401` auto-disables the channel; `403` soft-circuit-breaks the
   channel×model×colo triple for 30 min and retries elsewhere; `429` enters an
   escalating cooldown; `408`/`5xx` retry.
-- Other 4xx (`400`/`404`…) are treated as the caller's fault and stop the request
-  at once. Exception: a best-effort channel (`{"best_effort": true}` in the channel
-  config — free tiers, public instances) does not end the request when the upstream
-  rejects it; the gateway walks on to the next channel without spending retry
-  budget, and still records the failure in `relay_events`.
 - Three-tier upstream timeouts: headers 60s, stream idle 300s, non-stream body
   600s — **no total-duration cap on streams**. Healthy long streams are never
   cut; if an upstream omits `finish_reason`, the gateway synthesizes the

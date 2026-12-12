@@ -490,36 +490,6 @@ test('400 仍是调用方错误：在 A 就停下，且不写软熔断', async (
   assert.equal(await w.kv._has(deny403Key(6, MODEL, 'UNKNOWN')), false, '400 不得进入 403 软熔断');
 });
 
-/* --------------------------------------------------- best_effort：尽力而为渠道 */
-
-test('best_effort 渠道的 400：不终止请求，换到 B 继续；渠道保持启用、不写软熔断', async () => {
-  // 免费额度这类渠道是「能用就用、不能用别添乱」：上游对它的确定性拒绝（地区限制、不认某个参数）
-  // 不是调用方的错，不该让本来 B 能处理的请求失败。
-  const w = makeWorld();
-  w.channels[0].config = '{"best_effort": true}';
-  const { res, calls } = await call(w, [
-    { status: 400, body: err('free tier is not available in your country') },
-    { status: 200, body: ok(MODEL) },
-  ]);
-  assert.equal(res.status, 200, 'A 被拒后应由 B 顶上');
-  assert.deepEqual(calls, ['a.test', 'b.test'], '必须先试高优先级的 A，被拒后才轮到 B');
-  assert.equal(res.headers.get('X-OneAPI-Channel'), '7');
-  assert.equal(w.channels[0].status, 1, '400 不得禁用渠道 A');
-  assert.equal(await w.kv._has(deny403Key(6, MODEL, 'UNKNOWN')), false, '400 不进 403 软熔断');
-  assert.equal(w.events.some((binds) => binds.includes(6) && binds.includes(400)), true, '这次失败仍要记进 relay_events，健康页才看得见它在被拒');
-});
-
-test('best_effort 渠道的 400：没有下一个渠道时才把 400 交给客户端，且全额退款', async () => {
-  const w = makeWorld();
-  w.channels[0].config = '{"best_effort": true}';
-  w.abilities = w.abilities.filter((a) => a.channel_id === 6);
-  w.channels = w.channels.filter((c) => c.id === 6);
-  const { res, calls } = await call(w, [{ status: 400, body: err('bad request') }]);
-  assert.equal(res.status, 400, '没有别的渠道可换时，上游的 400 原样交给客户端');
-  assert.deepEqual(calls, ['a.test']);
-  assert.equal(net(w), 0, '失败的请求要全额退款');
-});
-
 test('A 健康时永远先走 A，不碰 B（优先级顺序不受影响）', async () => {
   const w = makeWorld();
   const { res, calls } = await call(w, [{ status: 200, body: ok(MODEL) }]);

@@ -782,15 +782,13 @@ async function handleRelay(
     /*
      * 其余 4xx（400/404…）是调用方的错，换渠道无济于事，立刻停止（无需占配额，
      * 循环马上就要退出了）。
-     *
-     * 例外：config 声明了 best_effort 的渠道——「能用就用、不能用别添乱」的那类
-     * （免费额度、公开实例）。上游对它的确定性拒绝（地区限制、不认某个参数）不是
-     * 调用方的错，不该连累整个请求：这次失败上面已经记进 relay_events，这里不终止，
-     * 接着试下一个候选。和 402/403 一样不占重试配额——tried 每轮在长，循环必然结束。
      */
-    else if (result.status < 500 && result.status !== 408 && result.status !== 402 && result.status !== 403) {
-      if (parseConfig(channel).best_effort !== true) break;
-    }
+    /*
+     * 其它 4xx（400/404…，以及 402/403——它们上面已经处理完软熔断/换渠道）
+     * 是调用方或渠道侧的确定性错误，换渠道无济于事，立刻停止（无需占配额，
+     * 循环马上就要退出了）。
+     */
+    else if (result.status < 500 && result.status !== 408 && result.status !== 402 && result.status !== 403) break;
     // 5xx/408：上游侧/超时问题，占配额的有限重试。
     else quotaAttempts++;
   }

@@ -1,8 +1,9 @@
 import type { Env } from '../types';
 import { applyCredit, reconcile } from './ledger';
 import { pruneRelayEvents } from './health';
-import { findPrice, strictBillingEnabled, resolveBillableModel } from './pricing/llm';
-import { listModels, mapModel, csv, parseChannelPriceConfig } from './channel';
+import { findPrice, strictBillingEnabled } from './pricing/llm';
+import { listModels, mapModel, csv, resolveChannelBilling } from './channel';
+import { IMAGE_CHANNEL_TYPE } from '../relay/images';
 import { findUnpricedChannelModels, ACTUAL_MODEL } from './model-billing';
 import { getOptions } from './options';
 import type { Options } from './options';
@@ -291,15 +292,15 @@ export async function detectUnpricedModels(env: Env, options?: Options): Promise
   const since = Math.floor(Date.now() / 1000) - 86400;
   const opts = options ?? (await getOptions(env));
   try {
-    const channels = await env.DB.prepare('SELECT id, name, type, status, models, model_mapping, price_config FROM channels WHERE status = 1').all<ChannelRow>();
+    const channels = await env.DB.prepare('SELECT id, name, type, status, models, model_mapping, config, price_config FROM channels WHERE status = 1').all<ChannelRow>();
     // (渠道, 模型) 全都无价 → 这个模型整体无价；有一家有价就不算。
     const combos = findUnpricedChannelModels(channels.results ?? [], opts);
     const pricedSomewhere = new Set<string>();
+    const modelScope = (type: string, model: string) => `${type === IMAGE_CHANNEL_TYPE ? 'images' : 'non-images'}:${model}`;
     for (const channel of channels.results ?? []) {
-      const channelPrices = parseChannelPriceConfig(channel);
       for (const requested of csv(channel.models ?? '')) {
-        if (requested && !requested.includes(':') && resolveBillableModel(requested, mapModel(channel, requested), opts, channelPrices)) {
-          pricedSomewhere.add(requested);
+        if (requested && !requested.includes(':') && resolveChannelBilling(channel, requested, mapModel(channel, requested), opts)) {
+          pricedSomewhere.add(modelScope(channel.type, requested));
         }
       }
     }
@@ -309,7 +310,7 @@ export async function detectUnpricedModels(env: Env, options?: Options): Promise
      */
     const unpriced = [...new Set(
       combos
-        .filter((c) => !c.requested.includes(':') && !pricedSomewhere.has(c.requested))
+        .filter((c) => !c.requested.includes(':') && !pricedSomewhere.has(modelScope(c.channelType, c.requested)))
         .map((c) => c.upstream || c.requested),
     )];
     if (!unpriced.length) return [];

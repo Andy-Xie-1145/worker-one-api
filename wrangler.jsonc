@@ -1,38 +1,29 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "oneapi-workers",
+  "account_id": "12cf2dbf18223c450a056a404f06ea02",
   "main": "src/index.ts",
   "compatibility_date": "2026-08-01",
   "compatibility_flags": ["nodejs_compat"],
   "observability": { "enabled": true },
-  // 显式写死 CPU 上限：不写会按部署当时的套餐取默认值并存进版本，升级套餐后不重新部署不生效
-  //（2026-11-30：免费版时期部署的 50 ms 上限导致约 21% 请求 exceededCpu）。
   "limits": { "cpu_ms": 1000 },
-  "vars": {
-    // 管理员令牌：生产用 `wrangler secret put ADMIN_KEY` 配成加密 Secret（不要提交到仓库）；
-    // 本地开发写 .dev.vars（已被 gitignore）。没有配置时管理面返回 503 而不是敞开。
-    // 可选：路由缺口告警冷却（分钟），默认 30。
-    // "WECOM_HEALTH_ALERT_COOLDOWN_MIN": "30"
-  },
-  // Secret（不要写进这里）：
-  //   WECOM_WEBHOOK_URL         账本自检告警（lib/watchdog.ts）
-  //   WECOM_HEALTH_WEBHOOK_URL  路由缺口 503 告警 + 恢复通知（lib/route-alert.ts）
+  // Global opt-in. Channel/model drafts also default to disabled.
+  "vars": { "MODEL_PROBE_ENABLED": "0" },
+  "routes": [
+    { "pattern": "oneapi.andyxievpn.ccwu.cc", "custom_domain": true }
+  ],
   "assets": { "directory": "./public", "binding": "ASSETS" },
   "d1_databases": [
     {
       "binding": "DB",
       "database_name": "oneapi",
-      "database_id": "4527d8b4-b712-4627-804d-8dba37572112"
+      "database_id": "ceed0721-d7ee-4f98-964b-4fb1ecdf8d6f"
     }
   ],
   "kv_namespaces": [
-    { "binding": "CACHE", "id": "0cb8a1d723494ac68d923550ff18981c" }
+    { "binding": "CACHE", "id": "2753a7543c41434d836f8c1238c5464e" }
   ],
-  // 两个定时任务：0 19 * * * 账本自检；*/5 * * * * 退回无人认领的中继预扣 + 路由缺口恢复。
-  // 后者必须和 lib/watchdog.ts 的 SWEEP_CRON 一模一样。
   "triggers": {
     "crons": ["0 19 * * *", "*/5 * * * *"]
   }
-  // 自定义域按需配置（公开仓库不暴露线上域名）：
-  // "routes": [{ "pattern": "你的域名", "custom_domain": true }]
 }

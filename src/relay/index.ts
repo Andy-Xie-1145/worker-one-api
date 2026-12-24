@@ -1,6 +1,7 @@
 import type { Adaptor } from './adaptor';
 import { openaiAdaptor, OPENAI_COMPATIBLE_PRESETS } from './openai';
 import { openaiResponsesAdaptor } from './responses';
+import { IMAGE_CHANNEL_TYPE, openaiImagesAdaptor } from './images';
 import { anthropicAdaptor } from './anthropic';
 import { geminiAdaptor } from './gemini';
 import { azureAdaptor } from './azure';
@@ -36,6 +37,7 @@ export const systemoneAdaptor: Adaptor = {
 export const ADAPTORS: Record<string, Adaptor> = {
   openai: openaiAdaptor,
   'openai-responses': openaiResponsesAdaptor,
+  [IMAGE_CHANNEL_TYPE]: openaiImagesAdaptor,
   anthropic: anthropicAdaptor,
   gemini: geminiAdaptor,
   azure: azureAdaptor,

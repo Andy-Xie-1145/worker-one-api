@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
 import {
   type Env, type Vars, type TokenRow, type ChannelRow,
   ChannelStatusEnabled, ChannelStatusManuallyDisabled, ChannelStatusAutoDisabled, TokenStatusEnabled, LogTypeManage,
@@ -6,9 +7,14 @@ import {
 import { randomKey } from '../lib/crypto';
 import { publicToken, revealTokenKey } from '../lib/token-key';
 import { requireAdmin, invalidateTokenCache, ensureOwner } from '../lib/auth';
-import { getOptions, setOptions, DEFAULT_OPTIONS } from '../lib/options';
-import { rebuildAbilities, deleteAbilities, listModels, csv, parseConfig, resolveTestModel, validateTokenAclInput, parseTokenAcl, normalizeChannelTags, validateChannelConfig } from '../lib/channel';
+import { getOptions, setOptions, DEFAULT_OPTIONS, validateDefaultPrice, validatePricingOptions } from '../lib/options';
+import { rebuildAbilities, deleteAbilities, listModels, csv, mapModel, parseConfig, resolveTestModel, validateTokenAclInput, parseTokenAcl, normalizeChannelTags, validateChannelConfig } from '../lib/channel';
 import { buildProbeRequest } from '../lib/channel-probe';
+import { captureOf, captureUpstream } from '../lib/capture';
+import { channelDeclaredDecisionOnly } from '../lib/capability';
+import { MODEL_PROBE_MODEL_NAME_LIMIT, modelProbeTargetSignature, parseModelProbeConfig, supportsModelProbe } from '../lib/model-probe-config';
+import { modelProbeRuntimeReady } from '../lib/model-probe-runtime';
+import type { ProbeResult } from '../lib/model-probe-policy';
 import { listUpstreamModels } from '../lib/upstream-models';
 import { loadModelBilling, ACTUAL_MODEL } from '../lib/model-billing';
 import { reconcile, applyCredit } from '../lib/ledger';
@@ -16,10 +22,75 @@ import { getHeartbeat, runWatchdog } from '../lib/watchdog';
 import { listInflight } from '../lib/inflight';
 import { listCooling, deriveState, overallState, percentiles, engineOf } from '../lib/health';
 import { ADAPTORS, OPENAI_COMPATIBLE_PRESETS } from '../relay';
-import { PRICE_TABLE, DEFAULT_PRICE, ALIAS_PREFIXES, QUOTA_PER_USD, quotaToUSD, validatePriceSpec, type Price, type PriceSpec } from '../lib/pricing';
+import { PRICE_TABLE, DEFAULT_PRICE, ALIAS_PREFIXES, QUOTA_PER_USD, quotaToUSD, validatePriceOverrides, type Price, type PriceSpec } from '../lib/pricing';
 import { runCli } from '../lib/cli';
 import { SPA_BUILD } from '../lib/version';
 import type { AdaptorContext } from '../relay/adaptor';
+import { deliveredImageCount } from '../relay/images';
+
+function imageTestPreview(json: any): { b64_json: string } | { url: string } | null {
+  if (json?.error || json?.status === 'failed' || deliveredImageCount(json, 1) !== 1) return null;
+  const image = json.data[0];
+  const b64 = image.b64_json;
+  if (typeof b64 === 'string' && b64.length <= 16 * 1024 * 1024 && /^[A-Za-z0-9+/]+={0,2}$/.test(b64)) return { b64_json: b64 };
+  if (typeof image.url === 'string' && image.url.length <= 8192) {
+    try {
+      const url = new URL(image.url);
+      if (url.protocol === 'https:' && !url.username && !url.password) return { url: url.href };
+    } catch { /* Not a previewable URL. */ }
+  }
+  return null;
+}
+
+// 管理端排障文本：URL 只显示 origin/path，绝不附带请求头或查询参数。
+function imageTestUrl(raw: string, base?: string): string {
+  try {
+    const url = new URL(raw, base);
+    return url.origin + url.pathname;
+  } catch { return '（URL 无效）'; }
+}
+
+function imageTestException(error: unknown, depth = 0): string {
+  if (!(error instanceof Error)) return String(error);
+  const code = 'code' in error && typeof error.code === 'string' ? ` [${error.code}]` : '';
+  const cause = depth < 3 && error.cause != null ? `\n原因：${imageTestException(error.cause, depth + 1)}` : '';
+  return `${error.name}${code}: ${error.message}${cause}`;
+}
+
+async function imageTestErrorBody(resp: Response): Promise<string> {
+  if (!resp.body) return '';
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let left = 16 * 1024;
+  let text = '';
+  try {
+    while (left > 0) {
+      const { value, done } = await reader.read();
+      if (done) return text + decoder.decode();
+      text += decoder.decode(value.subarray(0, left), { stream: true });
+      left -= value.length;
+    }
+    return text + decoder.decode() + '\n…（上游正文已截断）';
+  } finally {
+    if (left <= 0) void reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
+function imageTestRedact(text: string, key: string, headers: Record<string, string>): string {
+  const values = [key, ...Object.entries(headers).filter(([name]) => name.toLowerCase() !== 'content-type').flatMap(([, value]) =>
+    typeof value === 'string' ? [value, value.replace(/^(?:bearer|basic)\s+/i, '')] : [],
+  )];
+  const secrets = new Set(values.filter(Boolean));
+  for (const value of values.filter(Boolean)) {
+    secrets.add(JSON.stringify(value).slice(1, -1));
+    try { secrets.add(encodeURIComponent(value)); } catch { /* 无效 Unicode 不影响遮盖原值。 */ }
+  }
+  for (const secret of [...secrets].filter(Boolean).sort((a, b) => b.length - a.length)) text = text.replaceAll(secret, '[已隐藏]');
+  text = text.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [已隐藏]')
+    .replace(/([?&](?:key|api[_-]?key|token|access_token|sig|signature|x-amz-signature)=)[^&#\s"'<>]+/gi, '$1[已隐藏]');
+  return text.length > 8192 ? text.slice(0, 8192) + '\n…（详情已截断）' : text;
+}
 
 const api = new Hono<{ Bindings: Env; Variables: Vars }>();
 
@@ -35,7 +106,7 @@ function maskKey(key: string): string {
 /**
  * 规整一个渠道的按模型价格覆盖（channels.price_config）。
  * 接受对象或 JSON 字符串；空 / `{}` 归一为 ''；逐条走 validatePriceSpec。
- * 键是**请求名**（渠道 models 里声明的那个名字）。
+ * 键是 **model_mapping 之后的实际模型名**（无映射时就是请求名）。
  */
 function normalizeChannelPriceConfig(input: unknown): { ok: true; json: string } | { ok: false; error: string } {
   if (input === null || input === undefined) return { ok: true, json: '' };
@@ -48,15 +119,10 @@ function normalizeChannelPriceConfig(input: unknown): { ok: true; json: string }
       return { ok: false, error: 'price_config 不是合法 JSON' };
     }
   }
-  if (typeof input !== 'object' || Array.isArray(input)) return { ok: false, error: 'price_config 必须是对象' };
-  const out: Record<string, PriceSpec> = {};
-  for (const [model, spec] of Object.entries(input as Record<string, unknown>)) {
-    if (spec === null || spec === undefined) continue; // null 条目 = 删除该模型
-    const v = validatePriceSpec(spec);
-    if (!v.ok) return { ok: false, error: `模型 ${model} 的价格配置有误：${v.error}` };
-    out[model] = v.spec;
-  }
-  return { ok: true, json: Object.keys(out).length ? JSON.stringify(out) : '' };
+  const result = validatePriceOverrides(input);
+  if (!result.ok) return { ok: false, error: `price_config：${result.error}` };
+  const { overrides } = result;
+  return { ok: true, json: Object.keys(overrides).length ? JSON.stringify(overrides) : '' };
 }
 
 /** DB 里的渠道价格 JSON 文本 → 响应对象（null = 无覆盖）。 */
@@ -343,56 +409,38 @@ api.get('/pricing', requireAdmin, async (c) => {
 /**
  * 全局价格配置，**整包替换**：
  *
- *   { "overrides": {"模型名": PriceSpec | null}, "default_price"?: Price }
+ *   { "overrides"?: {"模型名": PriceSpec | null}, "default_price"?: Price | null }
  *
- * - overrides 里值为 null 的条目 = 删除该模型的覆盖（回到内置价）；
- *   不出现的模型同样视为无覆盖——所以「恢复默认」就是把它从包里去掉。
- * - default_price（可选，只支持固定价）= 未知模型的兜底价，改它不动 overrides。
- * 每条都校验（固定价形状 / 表达式编译+冒烟），任何一条不合法整包拒绝。
+ * - 传入 overrides 时整包替换。值为 null 或未列出的模型清除覆盖（回到内置价）。
+ * - default_price（可选，只支持 token 常量）= 未知模型的兜底价；null 启用严格计费。
+ * 每条都校验（固定单价 / token 费率），任何一条不合法整包拒绝。
  * 渠道还可以在「渠道」里配自己的价格覆盖（channels.price_config），优先级比这里高。
  */
 api.put('/pricing/overrides', requireAdmin, async (c) => {
   const body = await c.req.json<{ overrides?: Record<string, unknown>; default_price?: unknown }>().catch(() => null);
-  if (!body || typeof body !== 'object') {
-    return c.json(fail('body 必须是 {"overrides": {...}, "default_price"?: {...}}'), 400);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return c.json(fail('body 必须是 {"overrides"?: {...}, "default_price"?: {...} | null}'), 400);
   }
-  const out: Record<string, PriceSpec> = {};
-  if (body.overrides !== undefined) {
-    if (typeof body.overrides !== 'object' || body.overrides === null || Array.isArray(body.overrides)) {
-      return c.json(fail('overrides 必须是 {"模型名": PriceSpec | null} 对象'), 400);
-    }
-    for (const [model, spec] of Object.entries(body.overrides)) {
-      if (spec === null || spec === undefined) continue;
-      const v = validatePriceSpec(spec);
-      if (!v.ok) return c.json(fail(`模型 ${model} 的价格配置有误：${v.error}`), 400);
-      out[model] = v.spec;
-    }
-  }
-
-  const patch: Record<string, unknown> = { ModelPriceOverride: out };
+  const patch: Record<string, unknown> = {};
+  let overrides: Record<string, PriceSpec> | undefined;
   let defaultPrice: Price | null | undefined;
+  if (body.overrides !== undefined) {
+    const result = validatePriceOverrides(body.overrides);
+    if (!result.ok) return c.json(fail(`overrides：${result.error}`), 400);
+    patch.ModelPriceOverride = overrides = result.overrides;
+  }
   if (body.default_price !== undefined) {
-    // **null = 清除兜底价 = 启用严格计费**（未定价模型 503 拒绝）。兜底价本身必须
-    // 全常量：清不清是静态事实，表达式兜底会让"是否兜底"变成运行期才可知。
-    if (body.default_price === null) {
-      defaultPrice = null;
-      patch.DefaultPrice = null;
-    } else {
-      if (typeof body.default_price !== 'object' || Array.isArray(body.default_price)) {
-        return c.json(fail('default_price 只支持常量 {"in":..,"out":..,"cached_in"?:..} 或 null（启用严格计费）'), 400);
-      }
-      const v = validatePriceSpec(body.default_price);
-      if (!v.ok) return c.json(fail(`default_price 有误：${v.error}`), 400);
-      if (Object.values(v.spec).some((x) => typeof x !== 'number')) {
-        return c.json(fail('default_price 只支持常量（费率表达式只用于模型级价格配置）'), 400);
-      }
-      defaultPrice = v.spec;
-      patch.DefaultPrice = defaultPrice;
-    }
+    const result = validateDefaultPrice(body.default_price);
+    if (!result.ok) return c.json(fail(`default_price 有误：${result.error}`), 400);
+    patch.DefaultPrice = defaultPrice = result.spec;
   }
 
   await setOptions(c.env, patch);
-  return c.json(ok({ overrides: out, default_price: defaultPrice ?? (await getOptions(c.env)).DefaultPrice }, '已保存'));
+  const options = await getOptions(c.env);
+  return c.json(ok({
+    overrides: overrides ?? options.ModelPriceOverride,
+    default_price: defaultPrice === undefined ? options.DefaultPrice : defaultPrice,
+  }, '已保存'));
 });
 
 // ---------------------------------------------------------------- owner（管理令牌）
@@ -452,11 +500,138 @@ api.get('/channels/meta', requireAdmin, (c) =>
   ),
 );
 
+api.get('/channels/:id/model-probes', requireAdmin, async (c) => {
+  const id = Number(c.req.param('id'));
+  if (!Number.isSafeInteger(id) || id < 1) return c.json(fail('渠道不存在'), 404);
+  const { env } = c;
+  const channel = await env.DB.prepare('SELECT * FROM channels WHERE id = ?').bind(id).first<ChannelRow>();
+  if (!channel) return c.json(fail('渠道不存在'), 404);
+  const [options, decisionOnly, saved] = await Promise.all([
+    getOptions(env),
+    channelDeclaredDecisionOnly(env),
+    env.DB.prepare(`SELECT model, config_json, target_signature, last_result_json, next_run_at, mail_state
+      FROM model_probes WHERE channel_id = ?`).bind(id).all<{
+        model: string; config_json: string; target_signature: string; last_result_json: string | null;
+        next_run_at: number; mail_state: string | null;
+      }>(),
+  ]);
+  const probes = new Map((saved.results ?? []).map((row) => [row.model, row]));
+  return c.json(ok({
+    models: await Promise.all([...new Set(csv(channel.models))].map(async (model) => {
+      const row = probes.get(model);
+      const parsed = row && parseModelProbeConfig(parseStoredProbeJson(row.config_json));
+      const config = parsed?.ok ? parsed.config : null;
+      const supported = supportsModelProbe(channel, model, options, decisionOnly);
+      const currentEvidence = supported && config?.enabled && row && (row.last_result_json || row.mail_state)
+        && row.target_signature === await modelProbeTargetSignature(channel, model) ? row : null;
+      const mail = currentEvidence?.mail_state;
+      return {
+        model,
+        upstream_model: mapModel(channel, model),
+        supported,
+        config,
+        last_result: currentEvidence ? publicProbeResult(currentEvidence.last_result_json) : null,
+        next_run_at: supported && channel.status === ChannelStatusEnabled && config?.enabled && row?.next_run_at ? row.next_run_at : null,
+        mail_state: mail === 'pending' || mail === 'sent' || mail === 'expired' ? mail : null,
+      };
+    })),
+    runtime_ready: modelProbeRuntimeReady(env),
+  }), 200, { 'Cache-Control': 'no-store' });
+});
+
+function parseStoredProbeJson(raw: string | null): unknown {
+  if (raw === null || raw.length > 64 * 1024) return null;
+  try { return JSON.parse(raw); } catch { return null; }
+}
+
+// Allowlist only safe result metadata, including nested candidate fields.
+function publicProbeResult(raw: string | null): ProbeResult | null {
+  const parsed = parseStoredProbeJson(raw);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const row = parsed as Record<string, unknown>;
+  const { status, reason, checked_at } = row;
+  if ((status !== 'pass' && status !== 'suspected' && status !== 'inconclusive') ||
+      typeof reason !== 'string' || !/^[a-z0-9_]{1,100}$/.test(reason) ||
+      typeof checked_at !== 'number' || !Number.isSafeInteger(checked_at) || checked_at <= 0) return null;
+  const out: ProbeResult = { status, reason, checked_at };
+  const validLabel = (value: unknown): value is string => typeof value === 'string' && value.length > 0
+    && value.length <= MODEL_PROBE_MODEL_NAME_LIMIT && !/[\u0000-\u001f\u007f]/.test(value);
+  const validProbability = (value: unknown): value is number => typeof value === 'number' && value >= 0 && value <= 1;
+  for (const field of ['prediction', 'bank_version', 'model_version'] as const) {
+    const value = row[field];
+    if (validLabel(value)) out[field] = value;
+  }
+  if (validProbability(row.primary_probability)) out.primary_probability = row.primary_probability;
+  const count = row.concentration_count;
+  if (typeof count === 'number' && Number.isSafeInteger(count) && count >= 0) out.concentration_count = count;
+  if (Array.isArray(row.candidates)) {
+    out.candidates = [];
+    for (const candidate of row.candidates.slice(0, 10)) {
+      if (validLabel(candidate?.model) && validProbability(candidate?.probability)) {
+        out.candidates.push({ model: candidate.model, probability: candidate.probability });
+      }
+    }
+  }
+  return out;
+}
+
+api.put('/channels/:id/model-probes', requireAdmin, bodyLimit({
+  maxSize: 64 * 1024,
+  onError: (c) => c.json(fail('探针配置超过大小限制'), 413),
+}), async (c) => {
+  const id = Number(c.req.param('id'));
+  if (!Number.isSafeInteger(id) || id < 1) return c.json(fail('渠道不存在'), 404);
+  const { env } = c;
+  const channel = await env.DB.prepare('SELECT * FROM channels WHERE id = ?').bind(id).first<ChannelRow>();
+  if (!channel) return c.json(fail('渠道不存在'), 404);
+  const body = await c.req.json<{ model?: unknown; config?: unknown }>().catch(() => null);
+  const model = body?.model;
+  if (typeof model !== 'string' || !model || model.length > MODEL_PROBE_MODEL_NAME_LIMIT || !csv(channel.models).includes(model)) {
+    return c.json(fail('model 必须是渠道已列出的模型'), 400);
+  }
+  const [options, decisionOnly] = await Promise.all([getOptions(env), channelDeclaredDecisionOnly(env)]);
+  if (!supportsModelProbe(channel, model, options, decisionOnly)) return c.json(fail('该模型或渠道协议不支持探针'), 400);
+  const parsed = parseModelProbeConfig(body?.config);
+  if (!parsed.ok) return c.json(fail(parsed.error), 400);
+  const { config } = parsed;
+  const signature = await modelProbeTargetSignature(channel, model);
+  const intervalSeconds = config.interval_hours * 3600;
+
+  // Changing a config invalidates in-flight work and evidence, not the last-start cooldown.
+  await env.DB.prepare(`
+    INSERT INTO model_probes (channel_id, model, enabled, config_json, target_signature, next_run_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT (channel_id, model) DO UPDATE SET
+      enabled = excluded.enabled,
+      config_json = excluded.config_json,
+      target_signature = excluded.target_signature,
+      version = model_probes.version + 1,
+      next_run_at = CASE
+        WHEN model_probes.last_started_at = 0 THEN excluded.next_run_at
+        WHEN NOT json_valid(model_probes.config_json) THEN model_probes.last_started_at + ?
+        WHEN json_extract(model_probes.config_json, '$.interval_hours') IS NOT ? THEN model_probes.last_started_at + ?
+        ELSE MAX(model_probes.next_run_at, model_probes.last_started_at + ?)
+      END,
+      run_token = NULL,
+      last_result_json = NULL,
+      failure_streak = 0,
+      evidence_version = NULL,
+      incident_id = NULL,
+      mail_state = NULL,
+      mail_first_at = 0,
+      mail_next_at = 0,
+      mail_payload = NULL
+    WHERE model_probes.config_json <> excluded.config_json OR model_probes.target_signature <> excluded.target_signature
+  `).bind(id, model, Number(config.enabled), JSON.stringify(config), signature, config.enabled ? now() : 0,
+    intervalSeconds, config.interval_hours, intervalSeconds, intervalSeconds).run();
+  return c.json(ok(null, '已保存'), 200, { 'Cache-Control': 'no-store' });
+});
+
 function channelFromBody(b: any, existing?: ChannelRow): { ch: Omit<ChannelRow, 'id' | 'created_time' | 'test_time' | 'response_time' | 'balance' | 'used_quota'>; priceJson?: string; priceError?: string; configError?: string } {
   // price_config 不出现 = 不修改（编辑时）；显式传 {} / '' / null = 清空。
   let priceJson: string | undefined;
   if (b.price_config !== undefined || !existing) {
-    const price = normalizeChannelPriceConfig(b.price_config ?? (existing ? existing.price_config : null));
+    const price = normalizeChannelPriceConfig(b.price_config);
     if (!price.ok) return { ch: null as never, priceError: price.error };
     priceJson = price.json;
   }
@@ -552,24 +727,74 @@ api.post('/channels/:id/test', requireAdmin, async (c) => {
   if (!channel) return c.json(fail('渠道不存在'), 404);
 
   // model 支持 JSON body {model}（SPA 走法）与 ?model=（旧调用方兼容）。
-  const bodyModel = await c.req.json<{ model?: unknown }>().then((b) => b?.model).catch(() => undefined);
-  const picked = resolveTestModel(channel, bodyModel ?? c.req.query('model'));
+  const body = await c.req.json<{ model?: unknown; confirm_image_generation?: unknown }>().catch(() => null);
+  const picked = resolveTestModel(channel, body?.model ?? c.req.query('model'));
   if ('error' in picked) return c.json(fail(picked.error), 400);
   const model = picked.model;
 
-  const probeRes = buildProbeRequest(channel, model);
+  const probeRes = buildProbeRequest(channel, model, body?.confirm_image_generation === true);
   if (!probeRes.ok) return c.json(fail(probeRes.error), 200);
   const probe = probeRes.probe;
   const kindLabel = probe.label;
 
   const started = Date.now();
+  let imageStage = '连接上游 / 等待响应头';
+  let imageResponse: Response | undefined;
+  const imageFailure = (detail: string) => {
+    const reqId = imageResponse?.headers.get('x-request-id') ?? imageResponse?.headers.get('request-id');
+    const ray = imageResponse?.headers.get('cf-ray');
+    const location = imageResponse?.headers.get('location');
+    const lines = [
+      `生图测试未完成：${imageStage}（${Date.now() - started} ms）`,
+      `请求：POST ${imageTestUrl(probe.url)}`,
+      `模型：${model} → ${mapModel(channel, model)}`,
+      ...(imageResponse ? [`上游 HTTP ${imageResponse.status}${imageResponse.statusText ? ' ' + imageResponse.statusText : ''}`] : []),
+      ...(location && imageResponse && imageResponse.status >= 300 && imageResponse.status < 400 ? [`重定向（未跟随）：${imageTestUrl(location, probe.url)}`] : []),
+      ...(reqId ? [`上游请求 ID：${reqId}`] : []),
+      ...(ray ? [`CF-Ray：${ray}`] : []),
+      '', detail,
+    ];
+    return c.json(fail(imageTestRedact(lines.join('\n'), channel.key, probe.built.headers)), 200, { 'Cache-Control': 'no-store' });
+  };
   try {
-    const resp = await fetch(probe.url, {
-      method: 'POST',
-      headers: probe.built.headers,
-      body: probe.built.body,
-      signal: AbortSignal.timeout(30_000),
-    });
+    let resp: Response;
+    const send = () =>
+      fetch(probe.url, {
+        method: 'POST',
+        headers: probe.built.headers,
+        body: probe.built.body,
+        signal: AbortSignal.timeout(probe.kind === 'images' ? 120_000 : 30_000),
+        ...(probe.kind === 'images' ? { redirect: 'manual' as const } : {}),
+      });
+    /* 临时抓包（见 lib/capture.ts）：登记过就旁路记录这次上游尝试，语义不变。 */
+    const cap = captureOf(c.req.raw);
+    if (cap) {
+      cap.meta = { kind: 'admin-channel-test', channelId: channel.id, model };
+      resp = await captureUpstream(cap, { channel, url: probe.url, method: 'POST', headers: probe.built.headers, body: probe.built.body }, send);
+    } else resp = await send();
+    if (probe.kind === 'images') {
+      imageResponse = resp;
+      imageStage = '读取上游响应体';
+      const text = resp.ok ? await resp.text() : await imageTestErrorBody(resp);
+      const elapsed = Date.now() - started;
+      imageStage = '记录测试耗时';
+      try {
+        await c.env.DB.prepare('UPDATE channels SET test_time = ?, response_time = ? WHERE id = ?').bind(now(), elapsed, id).run();
+      } catch {
+        // Don’t replace an upstream error or suggest a generation retry if only the timing write failed.
+        console.warn('[channel-test] unable to save image test timing', id);
+      }
+      imageStage = '检查上游响应';
+      if (!resp.ok) return imageFailure(text || '（上游未返回错误正文）');
+      let json: unknown;
+      try { json = JSON.parse(text); } catch (error) {
+        imageStage = '解析上游 JSON';
+        return imageFailure(`${imageTestException(error)}\n\n${text || '（响应体为空）'}`);
+      }
+      const preview = imageTestPreview(json);
+      if (!preview) return imageFailure(`上游未返回可预览的图片。\n\n${text}`);
+      return c.json(ok({ elapsed_ms: elapsed, model, kind: probe.kind, image: preview }, `生图测试成功，耗时 ${elapsed}ms`), 200, { 'Cache-Control': 'no-store' });
+    }
     const elapsed = Date.now() - started;
     const text = await resp.text();
     await c.env.DB.prepare('UPDATE channels SET test_time = ?, response_time = ? WHERE id = ?').bind(now(), elapsed, id).run();
@@ -579,6 +804,7 @@ api.post('/channels/:id/test', requireAdmin, async (c) => {
     return c.json(ok({ elapsed_ms: elapsed, model, url: probe.url, kind: probe.kind }, `测试成功（${model}，${kindLabel}），耗时 ${elapsed}ms`));
   } catch (e: any) {
     // 网络/构建失败没有可用的上游耗时，如实说，不要编一个数字。
+    if (probe.kind === 'images') return imageFailure(`${imageTestException(e)}\n\n再次测试前请先确认上游是否已生成或计费。`);
     return c.json(fail(`测试失败（${kindLabel} ${probe.url}）：${e?.message ?? e}`), 200);
   }
 });
@@ -626,7 +852,7 @@ api.post('/channels/fetch-models', requireAdmin, async (c) => {
       }
     }
   }
-  if (!['openai', 'openai-responses', 'anthropic', 'gemini', 'azure'].includes(type)) {
+  if (!['openai', 'openai-responses', 'openai-images', 'anthropic', 'gemini', 'azure'].includes(type)) {
     return c.json(fail(`不支持的渠道类型：${type || '(空)'}`), 400);
   }
   if (!key) return c.json(fail('缺少 key（新增渠道请先填 Key；编辑已有渠道可留空改用库存 key）'), 400);
@@ -872,7 +1098,9 @@ api.put('/options', requireAdmin, async (c) => {
   const allowed = new Set(Object.keys(DEFAULT_OPTIONS));
   const filtered = Object.fromEntries(Object.entries(patch).filter(([k]) => allowed.has(k)));
   if (!Object.keys(filtered).length) return c.json(fail('没有可保存的配置项'), 400);
-  await setOptions(c.env, filtered);
+  const validated = validatePricingOptions(filtered);
+  if (!validated.ok) return c.json(fail(validated.error), 400);
+  await setOptions(c.env, validated.patch);
   return c.json(ok(null, '已保存'));
 });
 

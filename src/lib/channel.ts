@@ -1,9 +1,11 @@
 import { type Env, type ChannelRow, ChannelStatusEnabled } from '../types';
 import { getCooling } from './cooldown';
 import { getDenied403, UNKNOWN_COLO, type Deny403Entry } from './deny403';
-import type { PriceSpec } from './pricing/llm';
+import { fixedUnitQuota, resolveBillableModel, type BillingIdentity, type PriceSpec } from './pricing/llm';
+import type { Options } from './options';
 import { componentOf, type AliasIndex } from './alias';
 import { validateServiceTierConfig } from '../relay/service-tier';
+import { IMAGE_CHANNEL_TYPE, imageUnitQuota } from '../relay/images';
 
 export function csv(value: string): string[] {
   return (value ?? '')
@@ -53,6 +55,11 @@ export interface TokenChannelAcl {
   mode: 'whitelist' | 'blacklist';
   /** 条目：数字 = 渠道 ID；字符串 = 渠道标签名（channels.tags，多值）。两者可混用。 */
   channels: Array<number | string>;
+}
+
+function channelAclAllows(acl: TokenChannelAcl, id: number, tags: string[]): boolean {
+  const matches = acl.channels.includes(id) || tags.some((tag) => acl.channels.includes(tag));
+  return acl.mode === 'whitelist' ? matches : !matches;
 }
 
 /**
@@ -141,10 +148,18 @@ export async function deleteAbilities(env: Env, channelId: number): Promise<void
  * 「令牌无权访问」（权限问题，403）。权限判定之前先问这一句，否则对不存在的
  * 模型回 403 会把调用方引去查令牌配置，而真正要修的是模型名或渠道声明。
  */
-export async function anyChannelServes(env: Env, members: string[]): Promise<boolean> {
+type ChannelScope = 'images' | 'non-images';
+
+function channelScopeSql(scope?: ChannelScope): string {
+  if (!scope) return '';
+  const op = scope === 'images' ? '=' : '<>';
+  return ` AND channel_id IN (SELECT id FROM channels WHERE status = 1 AND type ${op} '${IMAGE_CHANNEL_TYPE}')`;
+}
+
+export async function anyChannelServes(env: Env, members: string[], scope?: ChannelScope): Promise<boolean> {
   if (!members.length) return false;
   const row = await env.DB.prepare(
-    `SELECT 1 AS hit FROM abilities WHERE model IN (${members.map(() => '?').join(',')}) AND enabled = 1 LIMIT 1`,
+    `SELECT 1 AS hit FROM abilities WHERE model IN (${members.map(() => '?').join(',')}) AND enabled = 1${channelScopeSql(scope)} LIMIT 1`,
   )
     .bind(...members)
     .first<{ hit: number }>();
@@ -183,10 +198,11 @@ export async function selectChannel(
   colo: string = UNKNOWN_COLO,
   acl?: TokenChannelAcl | null,
   aliasIndex?: AliasIndex | null,
+  scope: ChannelScope = 'non-images',
 ): Promise<ChannelSelection | null> {
   const members = aliasIndex ? componentOf(aliasIndex, model) : [model];
   const rows = await env.DB.prepare(
-    `SELECT model, channel_id, priority, weight FROM abilities WHERE model IN (${members.map(() => '?').join(',')}) AND enabled = 1 ORDER BY model`,
+    `SELECT model, channel_id, priority, weight FROM abilities WHERE model IN (${members.map(() => '?').join(',')}) AND enabled = 1${channelScopeSql(scope)} ORDER BY model`,
   )
     .bind(...members)
     .all<{ model: string; channel_id: number; priority: number; weight: number }>();
@@ -210,13 +226,6 @@ export async function selectChannel(
    * 过滤发生在候选生成阶段，重试/failover 的每一轮都带同一份 ACL。
    */
   if (acl) {
-    const match = (id: number): boolean => {
-      if (acl.channels.some((c) => typeof c === 'number' && c === id)) return true;
-      const hasTagEntries = acl.channels.some((c) => typeof c === 'string');
-      if (!hasTagEntries) return false;
-      const tags = channelTags.get(id) ?? [];
-      return tags.some((t) => acl.channels.includes(t));
-    };
     // 标签匹配需要候选渠道的标签数组：一次批量查询（只有 ACL 条目含标签时才查）。
     const channelTags = acl.channels.some((c) => typeof c === 'string')
       ? await (async () => {
@@ -227,7 +236,7 @@ export async function selectChannel(
           return new Map((rows2.results ?? []).map((r) => [r.id, parseChannelTags(r.tags)]));
         })()
       : new Map<number, string[]>();
-    const allowed = candidates.filter((r) => (acl.mode === 'whitelist' ? match(r.channel_id) : !match(r.channel_id)));
+    const allowed = candidates.filter((r) => channelAclAllows(acl, r.channel_id, channelTags.get(r.channel_id) ?? []));
     if (!allowed.length) return { kind: 'acl_denied', aclMode: acl.mode };
     candidates = allowed;
   }
@@ -284,7 +293,7 @@ export async function selectChannel(
 }
 
 /** Applies the channel's model_mapping JSON, e.g. {"gpt-4":"gpt-4o"}. */
-export function mapModel(channel: ChannelRow, model: string): string {
+export function mapModel(channel: Pick<ChannelRow, 'model_mapping'>, model: string): string {
   if (!channel.model_mapping) return model;
   try {
     const mapping = JSON.parse(channel.model_mapping);
@@ -295,7 +304,7 @@ export function mapModel(channel: ChannelRow, model: string): string {
   }
 }
 
-export function parseConfig(channel: ChannelRow): Record<string, any> {
+export function parseConfig(channel: Pick<ChannelRow, 'config'>): Record<string, any> {
   if (!channel.config) return {};
   try {
     const parsed = JSON.parse(channel.config);
@@ -320,6 +329,13 @@ export function validateChannelConfig(raw: string | null | undefined): string | 
   } catch {
     return null;
   }
+  const prices = parsed?.image_generation_prices;
+  if (prices !== undefined) {
+    if (!prices || typeof prices !== 'object' || Array.isArray(prices)) return 'image_generation_prices 必须是上游模型名到美元单价的对象';
+    for (const model of Object.keys(prices)) {
+      if (!model.trim() || imageUnitQuota(parsed, model) === null) return `image_generation_prices.${model} 必须是有效的非负美元单价`;
+    }
+  }
   const r = validateServiceTierConfig(parsed?.service_tier);
   if (!r.ok) return r.error;
   const billing = parsed?.service_tier_billing;
@@ -329,10 +345,73 @@ export function validateChannelConfig(raw: string | null | undefined): string | 
   return null;
 }
 
-/** Distinct model names across all enabled channels. */
-export async function listModels(env: Env): Promise<string[]> {
-  const rows = await env.DB.prepare('SELECT DISTINCT model FROM abilities WHERE enabled = 1 ORDER BY model').all<{ model: string }>();
+/** Distinct model names across all enabled channels or a protocol scope. */
+export async function listModels(env: Env, scope?: ChannelScope): Promise<string[]> {
+  const rows = await env.DB.prepare(`SELECT DISTINCT model FROM abilities WHERE enabled = 1${channelScopeSql(scope)} ORDER BY model`).all<{ model: string }>();
   return (rows.results ?? []).map((r) => r.model);
+}
+
+/** Resolve one applicable tariff for the chosen channel. Legacy image prices are channel overrides. */
+export function resolveChannelBilling(
+  channel: Pick<ChannelRow, 'id' | 'type' | 'config' | 'price_config'>,
+  requested: string, upstream: string, options?: Options,
+): BillingIdentity | null {
+  const prices = parseChannelPriceConfig(channel);
+  const images = channel.type === IMAGE_CHANNEL_TYPE;
+  let identity: BillingIdentity | null;
+  if (images) {
+    const channelPrice = resolveBillableModel(requested, upstream, undefined, prices);
+    // Token prices were never used by Images; an old token override must not mask the legacy image tariff.
+    if (channelPrice?.source === 'channel' && 'mode' in channelPrice.spec) {
+      identity = channelPrice;
+    } else {
+      const config = parseConfig(channel);
+      if (imageUnitQuota(config, upstream) !== null) return {
+        spec: { mode: 'image', usd: config.image_generation_prices[upstream] }, source: 'channel', billingModel: upstream,
+        via: requested === upstream ? 'requested' : 'upstream',
+      };
+      identity = resolveBillableModel(requested, upstream, options);
+    }
+  } else {
+    identity = resolveBillableModel(requested, upstream, options, prices);
+  }
+  if (!identity) return null;
+  if ('mode' in identity.spec) {
+    return (images || identity.spec.mode === 'request') && fixedUnitQuota(identity.spec) !== null ? identity : null;
+  }
+  return images ? null : identity;
+}
+
+/** Images discovery follows the same explicit price opt-in and ACL as relay routing. */
+export async function listImageModels(env: Env, acl: TokenChannelAcl | null, options: Options): Promise<string[]> {
+  const rows = await env.DB.prepare(
+    `SELECT a.model, c.id, c.type, c.tags, c.model_mapping, c.config, c.price_config FROM abilities a JOIN channels c ON c.id = a.channel_id
+      WHERE a.enabled = 1 AND c.status = 1 AND c.type = '${IMAGE_CHANNEL_TYPE}' ORDER BY a.model`,
+  ).all<Pick<ChannelRow, 'id' | 'type' | 'tags' | 'model_mapping' | 'config' | 'price_config'> & { model: string }>();
+  const names = new Set<string>();
+  for (const row of rows.results ?? []) {
+    if (acl && !channelAclAllows(acl, row.id, parseChannelTags(row.tags))) continue;
+    if (resolveChannelBilling(row, row.model, mapModel(row, row.model), options)) names.add(row.model);
+  }
+  return [...names];
+}
+
+/** Models backed by an enabled channel the token may use (ignores transient cooldowns). */
+export async function channelAclModelNames(env: Env, acl: TokenChannelAcl, index: AliasIndex): Promise<Set<string>> {
+  const rows = await env.DB.prepare(
+    `SELECT a.model, a.channel_id, c.tags FROM abilities a JOIN channels c ON c.id = a.channel_id WHERE a.enabled = 1 AND c.status = 1 AND c.type <> '${IMAGE_CHANNEL_TYPE}'`,
+  ).all<{ model: string; channel_id: number; tags: string }>();
+  const channelAllowed = new Map<number, boolean>();
+  const names = new Set<string>();
+  for (const row of rows.results ?? []) {
+    if (!channelAllowed.has(row.channel_id)) {
+      channelAllowed.set(row.channel_id, channelAclAllows(acl, row.channel_id, parseChannelTags(row.tags)));
+    }
+    if (channelAllowed.get(row.channel_id)) {
+      for (const name of componentOf(index, row.model)) names.add(name);
+    }
+  }
+  return names;
 }
 
 /**

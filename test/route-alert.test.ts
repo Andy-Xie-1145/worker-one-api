@@ -76,7 +76,7 @@ function makeDB(w: World) {
     if (/^SELECT quota FROM users WHERE id/.test(one)) return { quota: w.user.quota };
     if (/^UPDATE users SET quota = quota \+ \?/.test(one)) {
       w.user.quota += binds[0];
-      return { quota: w.user.quota };
+      return { results: [{ quota: w.user.quota }] };
     }
     if (/^INSERT INTO credits/.test(one)) {
       w.credits.push({ delta: binds[1], ref: binds[3] });

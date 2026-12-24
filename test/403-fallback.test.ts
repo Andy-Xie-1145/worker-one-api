@@ -134,7 +134,7 @@ function makeDB(w: World) {
       const [delta, id] = binds;
       if (w.user.id !== id) return null;
       w.user.quota += delta;
-      return { quota: w.user.quota };
+      return { results: [{ quota: w.user.quota }] };
     }
     if (/^INSERT INTO credits/.test(one)) {
       if (binds[3] && w.credits.some((c) => c.ref === binds[3])) throw new Error('UNIQUE constraint failed: credits.ref');

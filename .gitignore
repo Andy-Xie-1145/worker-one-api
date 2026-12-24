@@ -21,3 +21,9 @@ drain-result.txt
 # AI Studio 本地运行状态
 .ai-studio/
 .npm-cache/
+
+# Local captures, diagnostics, and runtime output
+/captures/
+/tmp/
+*.log
+/devlog/

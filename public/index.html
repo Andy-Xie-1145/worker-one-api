@@ -81,6 +81,40 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
 .term-in input:focus{outline:none;border-color:var(--accent)}
 .spin{width:14px;height:14px;border:2px solid var(--border);border-top-color:var(--accent);border-radius:50%;animation:spin .8s linear infinite;display:inline-block;vertical-align:-2px}
 @keyframes spin{to{transform:rotate(360deg)}}
+.image-api{margin:14px 0 0;padding:10px 12px 12px;border-left:3px solid var(--accent);background:var(--bg)}
+.image-api h3{font-size:14px;margin:0 0 4px}
+.image-api p{margin:4px 0 8px}
+.price-controls{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.price-controls select,.price-controls input{width:112px;max-width:100%}
+.price-controls input[inputmode=decimal]{width:144px}
+.channel-price-row{padding:8px 0;overflow-wrap:anywhere}
+.channel-price-row+.channel-price-row{border-top:1px solid var(--border)}
+.channel-price-row .price-controls{margin-top:4px}
+.legacy-image-price{margin-top:5px;color:var(--muted)}
+.legacy-image-price input{width:144px;max-width:100%}
+.price-controls :focus-visible,.legacy-image-price :focus-visible,.image-api summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.image-example{overflow-wrap:anywhere}
+.image-example{white-space:pre-wrap;background:var(--bg);padding:10px 12px;margin:6px 0 0;border:1px solid var(--border);border-radius:8px}
+.image-test-notice{margin:0 0 12px;padding:8px 10px;border-left:3px solid var(--warn);background:var(--bg)}
+.image-test-status{margin:10px 0 0;overflow-wrap:anywhere}
+.image-test-status:empty{margin:0}
+.image-test-detail{max-height:34vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;margin:8px 0 0;padding:10px 12px;background:var(--bg);border:1px solid var(--border);border-left:3px solid var(--err);border-radius:8px;font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}
+.image-test-preview{max-width:100%;max-height:48vh;object-fit:contain;border-radius:8px;margin-top:8px}
+.model-probe p{margin:4px 0 8px;overflow-wrap:anywhere}
+.model-probe .probe-notice{padding:8px 10px;border-left:3px solid var(--warn);background:var(--bg);margin:0 0 10px}
+.model-probe .probe-result{background:var(--bg);padding:10px 12px;margin:12px 0;border-radius:8px;overflow-wrap:anywhere}
+.model-probe h3{margin:0;font-size:14px}
+.model-probe .probe-facts{display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 12px;margin:8px 0 0;font-size:12.5px}
+.model-probe .probe-facts dt{color:var(--muted)}
+.model-probe .probe-facts dd{margin:0;min-width:0}
+.model-probe .probe-candidates{margin:6px 0 0;padding-left:20px;font-size:12.5px}
+.model-probe .probe-grid{display:grid;gap:0 12px;grid-template-columns:repeat(auto-fit,minmax(min(180px,100%),1fr))}
+.model-probe fieldset{border:0;padding:0;margin:0;min-width:0}
+.model-probe fieldset :disabled{opacity:.6}
+.model-probe textarea{min-height:60px}
+.model-probe .probe-enable{display:flex;gap:8px;align-items:center;color:var(--text);font-size:14px;font-weight:600;align-self:center}
+.model-probe .probe-enable input{width:auto}
+.model-probe :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 </style>
 </head>
 <body>
@@ -107,7 +141,7 @@ const QUOTA_PER_USD = 500000;
  * 所以页面每隔几分钟、以及每次切回标签页/获得焦点时，都跟 /api/status 对一次构建号：
  * 不一致先自动重载一次，重载后还不一致就挂横幅让人硬刷新，绝不带着旧逻辑继续跑。
  */
-const SPA_BUILD = '2026-12-11.1';
+const SPA_BUILD = '2026-12-24.1';
 const usd = (q) => '$' + (Number(q || 0) / QUOTA_PER_USD).toFixed(4);
 const num = (s) => { const n = Number(s); return Number.isFinite(n) ? n : 0; };
 const ts = (t) => (!t || t < 0) ? '—' : new Date(t * 1000).toLocaleString('zh-CN', { hour12: false });
@@ -334,7 +368,8 @@ function dialog(title, innerHTML, onSave, okLabel = '保存') {
   dlg.querySelector('[data-x]').onclick = close;
   dlg.querySelector('[data-ok]').onclick = async (e) => {
     e.target.disabled = true;
-    try { await onSave(dlg); close(); } catch (err) { toast(err.message, 'err'); e.target.disabled = false; }
+    try { if (await onSave(dlg) !== false) close(); } catch (err) { toast(err.message, 'err'); }
+    finally { e.target.disabled = false; }
   };
   return dlg;
 }
@@ -638,63 +673,72 @@ function pairsToModelMapping(text) {
   return JSON.stringify(out);
 }
 
-// 价格覆盖：对象/JSON 字符串 ↔ 行格式「模型 | 输入 | 输出 | 读 | 写30m | 写12h」的双向换算。
-// （GET /api/channels 返回的 price_config 是已解析对象——这就是之前 [object Object] 的根因。）
-function priceConfigToLines(pc) {
-  if (!pc) return '';
-  let o = pc;
-  if (typeof pc === 'string') {
-    const t = pc.trim();
-    if (!t) return '';
-    try { o = JSON.parse(t); } catch { return pc; }
-  }
-  if (!o || typeof o !== 'object' || Array.isArray(o)) return '';
-  return Object.entries(o).map(([m, s]) => {
-    const cols = [m, s.in ?? '', s.out ?? ''];
-    if (s.cached_in !== undefined || s.cache_write_5m !== undefined || s.cache_write_1h !== undefined) cols.push(s.cached_in ?? '');
-    if (s.cache_write_5m !== undefined || s.cache_write_1h !== undefined) cols.push(s.cache_write_5m ?? '');
-    if (s.cache_write_1h !== undefined) cols.push(s.cache_write_1h ?? '');
-    return cols.join(' | ');
-  }).join('\n');
-}
-function linesToPriceConfig(text) {
-  const t = (text || '').trim();
-  if (!t) return '';
-  if (t.startsWith('{')) { JSON.parse(t); return t; } // 兼容直接粘贴 JSON
-  const out = {};
-  for (const line of t.split('\n')) {
-    const cols = line.split('|').map((s) => s.trim()).filter((s) => s !== '');
-    if (!cols.length) continue;
-    if (cols.length < 3) throw new Error(`价格覆盖行格式错误：「${line.trim()}」（至少：模型 | 输入 | 输出，用 | 分隔）`);
-    const [m, i2, o2, cr, cw5, cw1] = cols;
-    const spec = { in: i2, out: o2 };
-    if (cr !== undefined) spec.cached_in = cr;
-    if (cw5 !== undefined) spec.cache_write_5m = cw5;
-    if (cw1 !== undefined) spec.cache_write_1h = cw1;
-    out[m] = spec;
-  }
-  if (!Object.keys(out).length) throw new Error('价格覆盖为空（要清空请提交 {}）');
-  return JSON.stringify(out);
-}
+// @price-ui-begin —— 管理页共享计费单位、表单与价目格式。
+const PRICE_MODES = { token: '按 Token', request: '按次', image: '按张', inherit: '继承' };
+const TOKEN_PRICE_FIELDS = [
+  ['in', '输入'], ['out', '输出'], ['cached_in', '缓存读'], ['cache_write_5m', '缓存写5m'], ['cache_write_1h', '缓存写1h'],
+];
+const DECIMAL_PRICE = /^[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[-+]?\d+)?$/i;
+const isFixedPrice = (spec) => spec?.mode === 'request' || spec?.mode === 'image';
+const fixedPriceUnit = (mode) => mode === 'image' ? '张' : '次';
+const channelPriceModes = (isImage) => isImage ? ['request', 'image'] : ['token', 'request'];
 
-// 价格覆盖：逐模型勾选行的渲染数据（GUI 表格，不再手写 JSON/行格式）。
-function priceRowsHtml(ch) {
-  let pc = {};
-  try { pc = ch.price_config && typeof ch.price_config === 'object' ? ch.price_config : {}; } catch { pc = {}; }
-  const models = [...new Set([...String(ch.models || '').split(',').map((s) => s.trim()).filter(Boolean), ...Object.keys(pc)])];
-  if (!models.length) return '<p class="muted" style="margin:0">先在上方填「模型列表」，这里会出现逐模型的价格行。</p>';
-  return models.map((m) => {
-    const s = pc[m] || {};
-    return `<div data-pcm="${esc(m)}" style="display:flex;flex-wrap:wrap;gap:4px 8px;align-items:center;margin:2px 0">
-      <label style="margin:0;display:flex;align-items:center;gap:4px;min-width:200px"><input type="checkbox" data-pcc style="width:auto"${pc[m] ? ' checked' : ''}> <span class="mono">${esc(m)}</span></label>
-      <input data-pcf="in" placeholder="输入价" value="${esc(s.in ?? '')}" style="width:110px"${pc[m] ? '' : ' disabled'}>
-      <input data-pcf="out" placeholder="输出价" value="${esc(s.out ?? '')}" style="width:110px"${pc[m] ? '' : ' disabled'}>
-      <input data-pcf="cached_in" placeholder="读(可省)" value="${esc(s.cached_in ?? '')}" style="width:100px"${pc[m] ? '' : ' disabled'}>
-      <input data-pcf="cache_write_5m" placeholder="写30m(可省)" value="${esc(s.cache_write_5m ?? '')}" style="width:100px"${pc[m] ? '' : ' disabled'}>
-      <input data-pcf="cache_write_1h" placeholder="写12h(可省)" value="${esc(s.cache_write_1h ?? '')}" style="width:100px"${pc[m] ? '' : ' disabled'}>
-    </div>`;
-  }).join('');
+function priceDraft(spec, emptyMode = 'token') {
+  return isFixedPrice(spec)
+    ? { mode: spec.mode, [spec.mode]: spec.usd ?? '' }
+    : { mode: spec ? 'token' : emptyMode, ...Object.fromEntries(TOKEN_PRICE_FIELDS.map(([f]) => [f, spec?.[f] ?? ''])) };
 }
+function tokenFieldValue(value) {
+  const raw = String(value ?? '').trim();
+  return !raw ? undefined : DECIMAL_PRICE.test(raw) ? Number(raw) : raw;
+}
+function draftPriceSpec(draft) {
+  if (draft.mode === 'inherit') return null;
+  if (isFixedPrice(draft)) {
+    const raw = String(draft[draft.mode] ?? '').trim();
+    return raw ? { mode: draft.mode, usd: DECIMAL_PRICE.test(raw) ? Number(raw) : NaN } : null;
+  }
+  const entries = TOKEN_PRICE_FIELDS.map(([f]) => [f, tokenFieldValue(draft[f])]).filter(([, value]) => value !== undefined);
+  return entries.length ? Object.fromEntries(entries) : null;
+}
+function validateDraftPrice(draft, spec, modes, allowBlank) {
+  if (allowBlank && !spec) return '';
+  if (!modes.includes(draft.mode)) return '此渠道类型不支持该计费单位，请更改或选择「继承」';
+  if (isFixedPrice(draft)) {
+    const amount = spec?.usd;
+    if (amount === undefined || amount < 0 || !Number.isSafeInteger(Math.round(amount * QUOTA_PER_USD) * (draft.mode === 'image' ? 10 : 1))) {
+      return '请输入有效的非负美元单价（0 表示免费）';
+    }
+  } else {
+    if (spec?.in === undefined || spec?.out === undefined) return '请同时填写输入价和输出价';
+    if (Object.values(spec).some((v) => typeof v === 'number' && (!Number.isFinite(v) || v < 0))) return 'Token 单价必须为非负数字或费率表达式';
+  }
+  return '';
+}
+function samePriceSpec(a, b) {
+  if (!a || !b) return a === b;
+  if (isFixedPrice(a) || isFixedPrice(b)) return a.mode === b.mode && a.usd === b.usd;
+  return TOKEN_PRICE_FIELDS.every(([f]) => tokenFieldValue(a[f]) === tokenFieldValue(b[f]));
+}
+function priceControls(draft, modes, model) {
+  const name = model ? `${model} 的` : '';
+  const options = modes.includes(draft.mode) ? modes : [...modes, draft.mode];
+  const mode = `<select data-field="mode" aria-label="${esc(name)}计费单位">${options.map((m) => `<option value="${m}"${m === draft.mode ? ' selected' : ''}${modes.includes(m) ? '' : ' disabled'}>${PRICE_MODES[m]}${modes.includes(m) ? '' : '（不适用）'}</option>`).join('')}</select>`;
+  const inputs = draft.mode === 'inherit' ? '' : !modes.includes(draft.mode)
+    ? `<span class="muted">${priceSummary(draftPriceSpec(draft))}（不参与计费）</span>`
+    : isFixedPrice(draft)
+      ? `<input data-field="${draft.mode}" type="text" inputmode="decimal" value="${esc(draft[draft.mode] ?? '')}" placeholder="USD / ${fixedPriceUnit(draft.mode)}" aria-label="${esc(name)}单价（USD / ${fixedPriceUnit(draft.mode)}）">`
+      : TOKEN_PRICE_FIELDS.map(([f, label]) => `<input type="text" class="mono" data-field="${f}" value="${esc(draft[f] ?? '')}" placeholder="${label}" aria-label="${esc(name)}${label}价（USD / 百万 Token）" title="${label}：USD / 百万 Token，数字或费率表达式">`).join('');
+  return `<div class="price-controls">${mode}${inputs}</div>`;
+}
+function priceSummary(spec) {
+  if (!spec) return '<span class="muted">—</span>';
+  if (isFixedPrice(spec)) return `${PRICE_MODES[spec.mode]} <span class="mono">$${esc(spec.usd)} / ${fixedPriceUnit(spec.mode)}</span>`;
+  const fields = TOKEN_PRICE_FIELDS.filter(([f]) => spec[f] != null)
+    .map(([f, label]) => `${label} <span class="mono">${esc(spec[f])}</span>`).join(' · ');
+  return fields ? `${fields} <span class="muted">USD / 百万 Token</span>` : '<span class="muted">—</span>';
+}
+// @price-ui-end
 
 // @tier-ui-begin —— 渠道表单的「服务档位」面板。test/tier-ui 会把这一段抽出来在 Node 里跑：除 wireTiers 外不碰 DOM。
 /** 各渠道类型在面板里给出的常用档位：[档位名, 文案]。不涉及的类型（决策接口等）返回空，面板不出。 */
@@ -878,6 +922,396 @@ const wireTiers = (dlg, ch) => {
 };
 // @tier-ui-end
 
+// @image-channel-ui-begin
+const IMAGE_CHANNEL = 'openai-images';
+const IMAGE_ENDPOINT = '/v1/images/generations';
+
+function imageChannelModels(models, mapping) {
+  const map = mapping ? JSON.parse(mapping) : {};
+  const pairs = new Map();
+  for (const model of new Set(String(models || '').split(/[,\n]/).map((s) => s.trim()).filter(Boolean))) {
+    const mapped = map && Object.hasOwn(map, model) ? map[model] : null;
+    const upstream = typeof mapped === 'string' && mapped ? mapped : model;
+    const aliases = pairs.get(upstream) || [];
+    aliases.push(model);
+    pairs.set(upstream, aliases);
+  }
+  return pairs;
+}
+function imageConfig(text) {
+  const config = text ? JSON.parse(text) : {};
+  if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('渠道额外配置必须是 JSON 对象');
+  return config;
+}
+function withImagePrices(text, models, mapping, drafts) {
+  const config = imageConfig(text);
+  const saved = config.image_generation_prices;
+  if (saved !== undefined && (!saved || typeof saved !== 'object' || Array.isArray(saved))) {
+    throw new Error('image_generation_prices 必须是“上游模型 → 单价”的 JSON 对象');
+  }
+  const prices = new Map(Object.entries(saved || {}));
+  let changed = false;
+  for (const model of imageChannelModels(models, mapping).keys()) {
+    if (drafts.has(model)) {
+      const raw = drafts.get(model).trim();
+      if (!raw) { changed = prices.delete(model) || changed; continue; }
+      if (!/^(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(raw)) throw new Error(`请为 ${model} 填写非负美元单价`);
+      prices.set(model, Number(raw));
+      changed = true;
+    }
+    if (!prices.has(model)) continue;
+    const usd = prices.get(model);
+    if (typeof usd !== 'number' || usd < 0 || !Number.isSafeInteger(Math.round(usd * QUOTA_PER_USD) * 10)) {
+      throw new Error(`请为 ${model} 填写有效的非负美元单价`);
+    }
+  }
+  if (!changed) return text;
+  if (prices.size) config.image_generation_prices = Object.fromEntries(prices);
+  else delete config.image_generation_prices;
+  return Object.keys(config).length ? JSON.stringify(config) : '';
+}
+function imageExample(model) {
+  return `POST ${location.origin}${IMAGE_ENDPOINT}\nAuthorization: Bearer <网关令牌>\nContent-Type: application/json\n\n${JSON.stringify({ model: model || '<模型列表中的请求名>', prompt: '一只蓝色纸鹤', n: 1 }, null, 2)}`;
+}
+function legacyImagePriceRow(model, value) {
+  return `<details class="legacy-image-price"><summary>旧版按张价${value === '' ? '（已清除，保存后生效）' : `：$${esc(value)} / 张`}</summary>
+    <label>旧版单价（USD / 张） <input data-image-model="${esc(model)}" type="text" inputmode="decimal" aria-label="${esc(model)} 的旧版单价（USD / 张）" value="${esc(value)}"></label>
+    <small>没有按次或按张的渠道覆盖时使用。留空清除旧价，再继承全局价。</small></details>`;
+}
+function channelPricePatch(drafts, original, isImage) {
+  const overrides = new Map(Object.entries(original));
+  for (const [model, draft] of drafts) {
+    const spec = draftPriceSpec(draft);
+    const unchanged = samePriceSpec(spec, overrides.get(model) ?? null);
+    // 生图以前就不使用已有 Token 覆盖；保留旧值，不阻止保存其他改动。
+    if (isImage && draft.mode === 'token' && unchanged) continue;
+    const error = validateDraftPrice(draft, spec, channelPriceModes(isImage), true);
+    if (error) throw new Error(`模型 ${model}：${error}`);
+    if (unchanged) continue;
+    if (spec) overrides.set(model, spec);
+    else overrides.delete(model);
+  }
+  if (overrides.size === Object.keys(original).length && [...overrides].every(([model, spec]) => Object.hasOwn(original, model) && spec === original[model])) return undefined;
+  return Object.fromEntries(overrides);
+}
+function imageExampleModel(pairs, prices, legacy) {
+  return ([...pairs].find(([m]) => isFixedPrice(prices.get(m)) || Object.hasOwn(legacy, m))?.[1] ?? pairs.values().next().value)?.[0];
+}
+function wireChannelPricing(dlg, ch = {}) {
+  const box = dlg.querySelector('#imageBox');
+  const rows = dlg.querySelector('#pcRows');
+  const note = dlg.querySelector('#pcHint');
+  const example = box.querySelector('#imageExample');
+  const original = ch.price_config || {};
+  const drafts = dlg._priceDrafts = new Map(Object.entries(original).map(([model, spec]) => [model, priceDraft(spec)]));
+  const legacyDrafts = dlg._imagePrices = new Map();
+  let pairs = new Map();
+  let legacy = {};
+  const isImage = () => val(dlg, 'type') === IMAGE_CHANNEL;
+  const modes = () => ['inherit', ...channelPriceModes(isImage())];
+  const setExample = () => {
+    if (isImage()) {
+      const prices = new Map([...drafts].map(([model, draft]) => [model, draftPriceSpec(draft)]));
+      const old = Object.fromEntries([...pairs.keys()].filter((model) => legacyDrafts.has(model) ? legacyDrafts.get(model).trim() !== '' : Object.hasOwn(legacy, model)).map((model) => [model, true]));
+      example.textContent = imageExample(imageExampleModel(pairs, prices, old));
+    }
+  };
+  const refresh = () => {
+    const active = isImage();
+    box.hidden = !active;
+    dlg.querySelectorAll('[data-non-image]').forEach((el) => { el.hidden = active; });
+    dlg.querySelector('#fill').hidden = active;
+    note.textContent = active
+      ? '选「继承」或留空：先用旧版按张价，再用全局生图价。已有 Token 价不参与生图计费。按次、按张为固定 USD 单价，不随尺寸或质量变化；0 表示免费。'
+      : '选「继承」或留空：使用全局价、内置价或兜底价。按 Token 填 USD / 百万 Token，可用费率表达式，缓存价可留空；按次只填固定 USD 单价。';
+    try { pairs = imageChannelModels(val(dlg, 'models'), pairsToModelMapping(val(dlg, 'model_mapping'))); }
+    catch {
+      rows.innerHTML = '<p class="muted" style="margin:0">修正模型重定向格式后，再设置单价。</p>';
+      example.textContent = imageExample();
+      return;
+    }
+    legacy = {};
+    if (active) {
+      try { legacy = imageConfig(val(dlg, 'config').trim()).image_generation_prices || {}; } catch { /* 保存时提示 JSON 错误 */ }
+      setExample();
+    }
+    const models = new Set([...pairs.keys(), ...drafts.keys()]);
+    rows.innerHTML = [...models].map((model) => {
+      const aliases = pairs.get(model);
+      const mapped = aliases && (aliases.length !== 1 || aliases[0] !== model);
+      const draft = drafts.get(model) ?? priceDraft(null, 'inherit');
+      const old = active && aliases && (legacyDrafts.has(model) || Object.hasOwn(legacy, model));
+      return `<div class="channel-price-row" data-pcm="${esc(model)}"><code>${esc(model)}</code> ${mapped ? `<span class="muted">请求名：${esc(aliases.join('、'))}</span>` : !aliases ? '<span class="muted">不在当前上游模型列表</span>' : ''}
+        ${priceControls(draft, modes(), model)}${old ? legacyImagePriceRow(model, legacyDrafts.get(model) ?? String(legacy[model])) : ''}</div>`;
+    }).join('') || '<p class="muted" style="margin:0">先在「模型列表」添加模型。</p>';
+  };
+  rows.addEventListener('input', (event) => {
+    const target = event.target;
+    const model = target.dataset.imageModel;
+    if (model !== undefined) {
+      legacyDrafts.set(model, target.value);
+      target.closest('details').querySelector('summary').textContent = target.value.trim() ? `旧版按张价：$${target.value} / 张` : '旧版按张价（已清除，保存后生效）';
+    } else if (target.dataset.field && target.dataset.field !== 'mode') {
+      const rowModel = target.closest('[data-pcm]').dataset.pcm;
+      drafts.get(rowModel)[target.dataset.field] = target.value;
+    }
+    setExample();
+  });
+  rows.addEventListener('change', (event) => {
+    const target = event.target;
+    if (target.dataset.field !== 'mode') return;
+    const row = target.closest('[data-pcm]');
+    const model = row.dataset.pcm;
+    const draft = drafts.get(model) ?? priceDraft(null, 'inherit');
+    draft.mode = target.value;
+    drafts.set(model, draft);
+    row.querySelector('.price-controls').outerHTML = priceControls(draft, modes(), model);
+    row.querySelector('[data-field="mode"]').focus();
+    setExample();
+  });
+  dlg.querySelector('#type').addEventListener('change', refresh);
+  for (const id of ['models', 'model_mapping', 'config']) dlg.querySelector('#' + id).addEventListener('input', refresh);
+  refresh();
+}
+function openImageTest(ch, models, refresh) {
+  let busy = false;
+  let done = false;
+  const dlg = dialog(`测试生图渠道 #${ch.id} ${ch.name}`, `
+    <p class="image-test-notice">仅向当前渠道发送一次生图请求，生成 1 张测试图，可能产生上游费用。</p>
+    <label for="imageTestModel">模型</label>
+    <select id="imageTestModel">${models.map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join('')}</select>
+    <p id="imageTestStatus" class="image-test-status" role="status"></p>
+    <pre id="imageTestDetail" class="image-test-detail" aria-label="生图测试错误详情" tabindex="0" hidden></pre>
+    <img id="imageTestPreview" class="image-test-preview" alt="测试生成的图片" referrerpolicy="no-referrer" hidden>`, async (form) => {
+    if (done) return;
+    if (busy) return false;
+    const select = form.querySelector('#imageTestModel');
+    const model = select.value;
+    if (!model) throw new Error('请先选择一个模型');
+    const status = form.querySelector('#imageTestStatus');
+    const detail = form.querySelector('#imageTestDetail');
+    detail.hidden = true;
+    detail.textContent = '';
+    const preview = form.querySelector('#imageTestPreview');
+    const confirm = form.querySelector('[data-ok]');
+    const cancel = form.querySelector('[data-x]');
+    busy = select.disabled = cancel.disabled = true;
+    status.textContent = '正在生成测试图…';
+    confirm.textContent = '生成中…';
+    try {
+      const result = await api('/channels/' + ch.id + '/test', { method: 'POST', body: { model, confirm_image_generation: true } });
+      const { b64_json: b64, url } = result.image;
+      const mime = b64?.startsWith('/9j/') ? 'image/jpeg' : b64?.startsWith('UklGR') ? 'image/webp' : 'image/png';
+      done = true;
+      status.textContent = `生成成功，耗时 ${result.elapsed_ms} ms`;
+      preview.onerror = () => {
+        preview.hidden = true;
+        status.textContent = `生成成功，耗时 ${result.elapsed_ms} ms；图片预览加载失败。`;
+      };
+      preview.hidden = false;
+      preview.src = b64 ? `data:${mime};base64,${b64}` : url;
+      cancel.hidden = true;
+    } catch (err) {
+      status.textContent = '生图测试未完成，详情如下。';
+      detail.textContent = err.message || String(err);
+      detail.hidden = false;
+    } finally {
+      busy = cancel.disabled = false;
+      select.disabled = done;
+      confirm.textContent = done ? '关闭' : '生成 1 张';
+      refresh();
+    }
+    return false;
+  }, '生成 1 张');
+  dlg.addEventListener('cancel', (event) => { if (busy) event.preventDefault(); });
+  dlg.addEventListener('close', () => dlg.remove(), { once: true });
+  return dlg;
+}
+// @image-channel-ui-end
+
+// @model-probe-ui-begin —— 每次打开渠道探针弹窗都读取管理 API；配置草稿与 API 的百分比/比例转换可独立测试。
+const PROBE_INTERVALS = [2, 4, 6, 12, 24];
+const probeChannelVisible = (type) => ['openai', 'openai-responses', 'anthropic', 'gemini', 'azure'].includes(type);
+// 挪动十进制小数点再转 Number，避免 0.58 * 100 显示为 57.99999999999999。
+function probeShift(n, places) {
+  const [coef, exp = '0'] = String(n).toLowerCase().split('e');
+  return Number(coef + 'e' + (Number(exp) + places));
+}
+const probePercentInput = (ratio) => ratio == null ? '' : String(probeShift(ratio, 2));
+const probePercentText = (ratio) => ratio == null ? '—' : probePercentInput(ratio) + '%';
+function probeDraft(config) {
+  return {
+    enabled: config?.enabled === true,
+    expected_model: config?.expected_model ?? '',
+    fallback_models: (config?.fallback_models ?? []).join('\n'),
+    direct_min: probePercentInput(config?.direct_min),
+    fallback_min: probePercentInput(config?.fallback_min),
+    concentration_min: probePercentInput(config?.concentration_min),
+    concentration_max_models: config?.concentration_max_models == null ? '' : String(config.concentration_max_models),
+    interval_hours: String(config?.interval_hours ?? 2),
+  };
+}
+function probeRatio(text, label, required, strict) {
+  if (!String(text).trim()) {
+    if (required) throw new Error('请填写' + label);
+    return null;
+  }
+  const n = Number(text);
+  if (!Number.isFinite(n) || n < 0 || n > 100 || (strict && n === 100)) {
+    throw new Error(label + (strict ? '须在 0% 至不足 100% 之间' : '须在 0% 至 100% 之间'));
+  }
+  return probeShift(n, -2);
+}
+function probeConfig(draft) {
+  const expected = draft.expected_model.trim();
+  if (draft.enabled && !expected) throw new Error('请填写精确的参考模型 ID');
+  if (expected.length > 256) throw new Error('参考模型 ID 最长 256 个字符');
+  const fallback = draft.fallback_models.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  if (fallback.length > 32 || fallback.some((s) => s.length > 256)) throw new Error('候补模型最多 32 个，每个 ID 最长 256 个字符');
+  if ([expected, ...fallback].some((s) => /[\u0000-\u001f\u007f]/.test(s))) throw new Error('模型 ID 不能包含控制字符');
+  if (new Set(fallback).size !== fallback.length || fallback.includes(expected)) throw new Error('候补模型 ID 不能重复，也不能包含参考模型 ID');
+  const requireFallback = draft.enabled && fallback.length > 0;
+  const max = draft.concentration_max_models.trim() === '' ? null : Number(draft.concentration_max_models);
+  if (requireFallback && max == null) throw new Error('请填写集中度模型数上限');
+  const minMax = fallback.length ? 3 : 1;
+  if (max != null && (!Number.isSafeInteger(max) || max < minMax || max > 10000)) throw new Error(`集中度模型数上限须为 ${minMax} 至 10000 的整数（不含上限）`);
+  const interval = Number(draft.interval_hours);
+  if (!PROBE_INTERVALS.includes(interval)) throw new Error('请选择有效的探测间隔');
+  return {
+    enabled: draft.enabled,
+    expected_model: expected,
+    fallback_models: fallback.sort(),
+    direct_min: probeRatio(draft.direct_min, '直接命中概率阈值', draft.enabled, true),
+    fallback_min: probeRatio(draft.fallback_min, '候补命中概率阈值', requireFallback, fallback.length > 0),
+    concentration_min: probeRatio(draft.concentration_min, '集中度概率阈值', requireFallback, fallback.length > 0),
+    concentration_max_models: max,
+    interval_hours: interval,
+  };
+}
+function probeOptionHtml(models) {
+  return models.map((m) => `<option value="${esc(m.model)}">${esc(m.model)}（${!m.supported ? '不支持' : m.config?.enabled ? '已启用' : '未启用'}）</option>`).join('');
+}
+function probeResultHtml(row) {
+  const r = row.last_result;
+  const kinds = { pass: ['通过', 'ok'], suspected: ['疑似不匹配', 'warn'], inconclusive: ['证据不足', ''] };
+  const kind = r ? (Object.hasOwn(kinds, r.status) ? kinds[r.status] : [r.status, '']) : ['尚无结果', ''];
+  const reasons = {
+    sampling_or_scoring_failed: '采样或评分未成功完成', missing_calibrated_probabilities: '缺少校准概率',
+    invalid_distribution: '概率分布无效', tie_for_first: '最高概率并列', expected_model_absent: '参考模型不在评分结果中',
+    primary_pass: '参考模型直接命中，概率达到判定条件', primary_below_direct_threshold: '参考模型概率未超过直接命中阈值',
+    unexpected_top_model: '最高概率模型不在允许的参考或候补模型中', missing_fallback_thresholds: '缺少候补判定阈值',
+    primary_below_fallback_threshold: '参考模型概率未超过候补命中阈值', too_diffuse: '模型概率过于分散，未满足集中度条件',
+    primary_outside_concentration: '参考模型不在集中模型集合中', unapproved_concentration_member: '集中模型集合包含未允许的模型',
+    fallback_pass: '候补模型命中，满足候补判定条件', invalid_config: '探针配置无效',
+  };
+  const mail = { pending: '待发送', sent: '已发送' };
+  const mailText = Object.hasOwn(mail, row.mail_state) ? mail[row.mail_state] : (row.mail_state || '—');
+  return `<div class="probe-result"><div class="row"><h3 style="flex:1">最近一轮结果</h3><span class="tag ${kind[1]}">${esc(kind[0])}</span></div>
+    ${r ? `<p>${esc(Object.hasOwn(reasons, r.reason) ? reasons[r.reason] : r.reason)}</p>` : ''}
+    <dl class="probe-facts"><dt>检测时间</dt><dd>${esc(ts(r?.checked_at))}</dd>
+      <dt>下次计划</dt><dd>${esc(ts(row.next_run_at))}</dd>
+      <dt>告警邮件</dt><dd>${esc(mailText)}</dd>
+      ${r?.prediction != null ? `<dt>预测模型</dt><dd class="mono">${esc(r.prediction)}</dd>` : ''}
+      ${r?.primary_probability != null ? `<dt>参考模型概率</dt><dd>${esc(probePercentText(r.primary_probability))}</dd>` : ''}
+      ${r?.concentration_count != null ? `<dt>集中度模型数</dt><dd>${esc(r.concentration_count)}</dd>` : ''}
+      ${r?.bank_version ? `<dt>题库版本</dt><dd class="mono">${esc(r.bank_version)}</dd>` : ''}
+      ${r?.model_version ? `<dt>评分模型版本</dt><dd class="mono">${esc(r.model_version)}</dd>` : ''}
+    </dl>
+    ${r?.candidates?.length ? `<details style="margin-top:8px"><summary>候选模型及概率</summary><ul class="probe-candidates">${r.candidates.map((c) => `<li><span class="mono">${esc(c.model)}</span>：${esc(probePercentText(c.probability))}</li>`).join('')}</ul></details>` : ''}
+    <p class="muted" style="font-size:12px;margin:8px 0 0">时间按浏览器本地时区显示。</p></div>`;
+}
+function probeModelHtml(row) {
+  if (!row) return '<p class="muted" role="status">该渠道尚无可配置的模型，请先保存渠道的模型列表。</p>';
+  const d = probeDraft(row.config);
+  const pct = (id, value, max = 100) => `<input id="${id}" type="number" inputmode="decimal" min="0" max="${max}" step="any" value="${esc(value)}" placeholder="未设置">`;
+  return `<p class="muted">实际请求的上游模型：<span class="mono">${esc(row.upstream_model)}</span></p>
+    ${probeResultHtml(row)}
+    ${row.supported ? '' : '<p class="muted" role="status">此模型不支持探针，不能配置或运行。</p>'}
+    ${row.supported || row.config ? `<fieldset id="probeFields"${row.supported ? '' : ' disabled'}><legend style="font-weight:600;padding:0">${row.supported ? '当前模型配置' : '已有配置（仅供查看）'}</legend>
+      <div class="probe-grid">
+        <label class="probe-enable"><input id="probeEnabled" type="checkbox"${d.enabled ? ' checked' : ''}> 启用定时探针</label>
+        <div><label for="probeInterval">探测间隔（小时）</label><select id="probeInterval">${PROBE_INTERVALS.map((h) => `<option value="${h}"${String(h) === d.interval_hours ? ' selected' : ''}>${h} 小时</option>`).join('')}</select></div>
+      </div>
+      <label for="probeExpected">参考模型 ID（启用时必填）</label>
+      <input id="probeExpected" class="mono" maxlength="256" value="${esc(d.expected_model)}" placeholder="精确模型 ID" aria-describedby="probeDirectHelp">
+      <label for="probeDirect">直接命中概率阈值（%，启用时必填）</label>${pct('probeDirect', d.direct_min)}
+      <p class="muted" id="probeDirectHelp" style="font-size:12px">参考模型的直接命中判定要求概率严格大于阈值，不预设阈值。</p>
+      <label for="probeFallback">候补模型 ID（可选，每行一个）</label>
+      <textarea id="probeFallback" aria-describedby="probeFallbackHelp" placeholder="精确模型 ID">${esc(d.fallback_models)}</textarea>
+      <p class="muted" id="probeFallbackHelp" style="font-size:12px">候补模型仅影响判定，不改变实际请求的模型或路由。启用且填写候补时，以下三项均必填。</p>
+      <div class="probe-grid">
+        <div><label for="probeFallbackMin">候补命中概率阈值（%）</label>${pct('probeFallbackMin', d.fallback_min)}</div>
+        <div><label for="probeConcentration">集中度概率阈值（%）</label>${pct('probeConcentration', d.concentration_min)}</div>
+        <div><label for="probeMax">集中度模型数上限（不含）</label><input id="probeMax" type="number" inputmode="numeric" min="1" max="10000" step="1" value="${esc(d.concentration_max_models)}" placeholder="未设置"></div>
+      </div>
+      <p class="muted" style="font-size:12px">若最高概率模型为候补，参考模型的概率须严格超过候补命中阈值。累计概率须严格超过集中度阈值，集中模型仅包含参考或候补模型（必须包含参考模型），且模型数小于填写的上限。</p>
+    </fieldset>` : ''}`;
+}
+function readProbeDraft(dlg) {
+  for (const id of ['probeDirect', 'probeFallbackMin', 'probeConcentration', 'probeMax']) {
+    if (dlg.querySelector('#' + id).validity.badInput) throw new Error('概率阈值与模型数上限必须填写有效数字');
+  }
+  return {
+    enabled: dlg.querySelector('#probeEnabled').checked,
+    expected_model: val(dlg, 'probeExpected'), fallback_models: val(dlg, 'probeFallback'),
+    direct_min: val(dlg, 'probeDirect'), fallback_min: val(dlg, 'probeFallbackMin'),
+    concentration_min: val(dlg, 'probeConcentration'), concentration_max_models: val(dlg, 'probeMax'),
+    interval_hours: val(dlg, 'probeInterval'),
+  };
+}
+async function openModelProbe(ch) {
+  const path = '/channels/' + ch.id + '/model-probes';
+  const result = await api(path);
+  const rows = result.models || [];
+  let selected = (rows.find((row) => row.supported) || rows[0])?.model ?? '';
+  let dirty = false, busy = false;
+  const title = `降智探针 · 渠道 #${ch.id} ${ch.name}`;
+  const dlg = dialog(title, `<div class="model-probe">
+    <p class="probe-notice">默认关闭。每轮将向本渠道的上游发送 3 次请求，可能产生上游费用；连续两次有效不匹配后发送告警邮件。探针是统计判定，并非模型身份的确证。</p>
+    ${result.runtime_ready ? '' : '<p class="probe-notice" role="status">探针运行环境尚未就绪。可保存配置，但暂不会运行。</p>'}
+    <label for="probeModel">选择要配置的模型</label><select id="probeModel"${rows.length ? '' : ' disabled'}>${rows.length ? probeOptionHtml(rows) : '<option value="">暂无模型</option>'}</select>
+    <div id="probeEditor"></div>
+  </div>`, async (form) => {
+    const row = rows.find((r) => r.model === val(form, 'probeModel'));
+    if (!row?.supported) throw new Error('此模型不支持探针');
+    const config = probeConfig(readProbeDraft(form));
+    const fields = form.querySelector('#probeFields');
+    const cancel = form.querySelector('[data-x]');
+    const select = form.querySelector('#probeModel');
+    busy = select.disabled = fields.disabled = cancel.disabled = true;
+    try {
+      await api(path, { method: 'PUT', body: { model: row.model, config } });
+      toast(`已保存探针配置（${row.model}）`, 'ok');
+    } finally {
+      busy = select.disabled = fields.disabled = cancel.disabled = false;
+    }
+  }, '保存当前模型');
+  dlg.setAttribute('aria-label', title);
+  const select = dlg.querySelector('#probeModel');
+  const editor = dlg.querySelector('#probeEditor');
+  const render = () => {
+    const row = rows.find((r) => r.model === selected);
+    editor.innerHTML = probeModelHtml(row);
+    dlg.querySelector('[data-ok]').disabled = !row?.supported;
+    dirty = false;
+  };
+  editor.oninput = editor.onchange = () => { dirty = true; };
+  select.value = selected;
+  select.onchange = () => {
+    if (dirty && !confirm('切换模型会丢弃当前未保存的设置。确定切换？')) {
+      select.value = selected;
+      return;
+    }
+    selected = select.value;
+    render();
+  };
+  dlg.addEventListener('cancel', (event) => { if (busy) event.preventDefault(); });
+  dlg.addEventListener('close', () => dlg.remove(), { once: true });
+  render();
+  return dlg;
+}
+// @model-probe-ui-end
+
 async function pageChannels(view) {
   const [rows, meta] = await Promise.all([api('/channels'), api('/channels/meta')]);
   const STATUS = { 1: ['启用', 'ok'], 2: ['手动禁用', 'err'], 3: ['自动禁用', 'warn'] };
@@ -885,13 +1319,13 @@ async function pageChannels(view) {
   view.replaceChildren($(`<div class="card">
     <div class="row" style="margin-bottom:12px"><h2 style="margin:0;flex:1">渠道</h2><button class="primary" id="new">新建渠道</button></div>
     ${table(['ID', '名称', '类型', '状态', '优先级/权重', '标签', '模型', '已用', '响应', '操作'], rows, (ch) => `<tr>
-      <td>${ch.id}</td><td>${esc(ch.name)}</td><td>${esc(ch.type)}</td>
+      <td>${ch.id}</td><td>${esc(ch.name)}</td><td>${ch.type === IMAGE_CHANNEL ? '<span class="tag">OpenAI Images</span>' : esc(ch.type)}</td>
       <td><span class="tag ${STATUS[ch.status]?.[1] || ''}">${STATUS[ch.status]?.[0] || ch.status}</span></td>
       <td>${ch.priority} / ${ch.weight}</td>
       <td>${parseTags(ch.tags).map((t2) => `<span class="tag">${esc(t2)}</span>`).join(' ') || '<span class="muted">—</span>'}</td>
       <td class="mono" style="max-width:260px;overflow:hidden;text-overflow:ellipsis">${esc(ch.models)}</td>
       <td>${usd(ch.used_quota)}</td><td>${ch.response_time ? ch.response_time + 'ms' : '—'}</td>
-      <td style="white-space:nowrap"><button data-test="${ch.id}">测试</button> <button data-edit="${ch.id}">编辑</button> <button class="danger" data-del="${ch.id}">删除</button></td></tr>`)}
+      <td style="white-space:nowrap"><button data-test="${ch.id}">测试</button>${ch.type === IMAGE_CHANNEL ? ` <button data-image-example="${ch.id}">调用示例</button>` : ''}${probeChannelVisible(ch.type) ? ` <button data-model-probe="${ch.id}">降智探针</button>` : ''} <button data-edit="${ch.id}">编辑</button> <button class="danger" data-del="${ch.id}">删除</button></td></tr>`) }
   </div>`));
 
   const form = (ch = {}) => {
@@ -928,17 +1362,22 @@ async function pageChannels(view) {
       <button type="button" id="mmAdd">添加</button>
     </div>
     <textarea id="model_mapping" placeholder="gpt-4:gpt-4o, a:b（旧名:新名 对，逗号分隔）">${modelMappingToPairs(ch.model_mapping)}</textarea>
-    <label>价格覆盖（仅本渠道生效：渠道价 &gt; 全局覆盖 &gt; 内置表）。勾选「覆盖」并填价；不勾的模型按全局/内置价计。</label>
-    <div id="pcRows" style="border:1px solid var(--border);border-radius:8px;padding:6px;max-height:300px;overflow:auto">
-      ${priceRowsHtml(ch)}
-    </div>
-    <p class="muted" style="margin:4px 0 0">值可填<b>数字或费率表达式</b>；「读/写」列留空 = 该分量按其默认规则计（读继承输入价、写按输入价或渠道写价）。全部不勾 = 无渠道覆盖。</p>
-    <div id="tierBox">${tierPanelInner(ch.type || meta.adaptors[0]?.name)}</div>
+    <section aria-labelledby="pcTitle" style="margin-top:12px">
+      <h3 id="pcTitle" style="margin:0;font-size:14px">渠道价格覆盖</h3>
+      <p id="pcHint" class="muted" style="margin:4px 0 6px"></p>
+      <div id="pcRows" style="border:1px solid var(--border);border-radius:8px;padding:0 8px;max-height:300px;overflow:auto"></div>
+    </section>
+    <section id="imageBox" class="image-api" aria-label="生图调用示例" hidden>
+      <details><summary><code>POST /v1/images/generations</code> 调用示例</summary><pre class="image-example" id="imageExample"></pre></details>
+    </section>
+    <div data-non-image><div id="tierBox">${tierPanelInner(ch.type || meta.adaptors[0]?.name)}</div></div>
     <label>渠道额外配置 JSON（可选，如 {"api_version":"2024-10-21"}）</label><textarea id="config">${esc(ch.config || '')}</textarea>
+    <div data-non-image>
     <label style="display:flex;align-items:center;gap:6px;margin-top:10px"><input type="checkbox" id="decisions" style="width:auto"> 此渠道承载决策接口（客户端 <code>POST /v1/decisions</code>）</label>
     <input id="decisions_path" placeholder="出站路径，默认 alpha/decisions（如 decide、systemone）">
     <p class="muted" style="margin:4px 0 0">最省事的做法：类型直接选 <b>Decision API</b>（OpenAI 方言，出站 <code>{base_url}/decisions</code>）或 <b>System One</b>（TypeSafe 方言，出站 <code>{base_url}/systemone</code>）——<b>base_url 写到版本段</b>（如 <code>https://api.typesafe.ai/v1</code>），网关只往后拼端点名、不注入也不剥除 /vN（与 chat/completions 同待遇）；<b>该渠道的模型全部自动视为决策模型</b>，无需声明，且网关在两种方言间自动翻译。OpenAI 形状渠道也可承载（OpenRouter 自动启用；勾选写入 <code>{"decisions":true}</code>，取消勾选移除），但模型需在「设置 → 仅决策接口的模型」声明。</p>
-    <label>系统提示词（可选，注入到每个请求）</label><textarea id="system_prompt">${esc(ch.system_prompt || '')}</textarea>`;
+    <label>系统提示词（可选，注入到每个请求）</label><textarea id="system_prompt">${esc(ch.system_prompt || '')}</textarea>
+    </div>`;
   };
 
   // 从上游拉取模型列表：POST /api/channels/fetch-models。新建渠道用表单现输入的
@@ -957,6 +1396,7 @@ async function pageChannels(view) {
         const ta = formDlg.querySelector('#models');
         const have = new Set(ta.value.split(/[,\n]/).map((s) => s.trim()).filter(Boolean));
         ta.value = [...have, ...picked.filter((m) => !have.has(m))].join(', ');
+        ta.dispatchEvent(new Event('input'));
         toast(`已合并 ${picked.length} 个模型`, 'ok');
       }, '合并选中项');
     dlg.querySelector('[data-ok]').disabled = true;
@@ -998,7 +1438,11 @@ async function pageChannels(view) {
 
   const wire = (dlg, ch = {}) => {
     dlg.querySelector('#preset').onchange = (e) => { if (e.target.value) dlg.querySelector('#base_url').value = e.target.value; };
-    dlg.querySelector('#fill').onclick = () => { dlg.querySelector('#models').value = meta.known_models.join(','); };
+    dlg.querySelector('#fill').onclick = () => {
+      const models = dlg.querySelector('#models');
+      models.value = meta.known_models.join(',');
+      models.dispatchEvent(new Event('input'));
+    };
     dlg.querySelector('#fetchModels').onclick = () => fetchUpstreamModels(dlg, ch);
     // 标签 chip 输入：回车或点 ＋ 添加一个标签，chip 上 × 移除。
     dlg._tags = parseTags(ch.tags);
@@ -1041,6 +1485,7 @@ async function pageChannels(view) {
       ta.value.split(',').map((s) => s.trim()).filter(Boolean).forEach((p) => { const i = p.indexOf(':'); if (i > 0) map[p.slice(0, i).trim()] = p.slice(i + 1).trim(); });
       map[from] = to;
       ta.value = Object.entries(map).map(([k, v]) => `${k}:${v}`).join(', ');
+      ta.dispatchEvent(new Event('input'));
       toast(`已添加重定向 ${from} → ${to}`, 'ok');
     };
     // 决策接口开关：类型选 decisions 时勾选并锁定（类型本身就是声明，路径输入仍可改）；
@@ -1076,16 +1521,9 @@ async function pageChannels(view) {
       };
       typeSel.onchange = sync;
       sync();
-      // 价格覆盖勾选行：勾选「覆盖」才解锁该模型的价目输入。
-      const pcRowsEl = dlg.querySelector('#pcRows');
-      pcRowsEl?.addEventListener('change', (e) => {
-        const cb = e.target.closest('[data-pcc]');
-        if (!cb) return;
-        const row = cb.closest('[data-pcm]');
-        row.querySelectorAll('[data-pcf]').forEach((inp) => { inp.disabled = !cb.checked; });
-      });
     }
     wireTiers(dlg, ch);
+    wireChannelPricing(dlg, ch);
   };
 
   const collect = (dlg, origPc) => {
@@ -1101,28 +1539,17 @@ async function pageChannels(view) {
       model_mapping: pairsToModelMapping(val(dlg, 'model_mapping')), config: val(dlg, 'config').trim(),
       system_prompt: val(dlg, 'system_prompt'),
     };
+    const isImage = body.type === IMAGE_CHANNEL;
+    // 未更改不提交 price_config；显式清空后提交 {}，旧版生图价单独保留。
+    const pc = channelPricePatch(dlg._priceDrafts, origPc || {}, isImage);
+    if (pc !== undefined) body.price_config = pc;
+    if (isImage) {
+      body.config = withImagePrices(body.config, body.models, body.model_mapping, dlg._imagePrices);
+      return body;
+    }
     // 服务档位面板：和打开时比对，改过了才写回 config（没动面板就不碰手写的 JSON）。
     const tiersNow = readTierSettings(dlg, body.type);
     if (JSON.stringify(canonicalTierSettings(tiersNow)) !== dlg._tierInit) body.config = withTierSettings(body.config, tiersNow);
-    // 价格覆盖（GUI 勾选行）：有勾选 = 整包提交；全不勾但原本有覆盖 = {}（清空）；
-    // 原本无覆盖且无勾选 = 不带字段（不修改）。
-    const pc = {};
-    let anyChecked = false;
-    for (const row of dlg.querySelectorAll('[data-pcm]')) {
-      if (!row.querySelector('[data-pcc]').checked) continue;
-      anyChecked = true;
-      const m = row.dataset.pcm;
-      const get = (f) => { const v = row.querySelector(`[data-pcf="${f}"]`).value.trim(); return v === '' ? undefined : v; };
-      const i2 = get('in'), o2 = get('out');
-      if (i2 === undefined || o2 === undefined) throw new Error(`模型 ${m} 已勾选覆盖，但输入/输出价必须填写`);
-      const spec = { in: i2, out: o2 };
-      const cr = get('cached_in'); if (cr !== undefined) spec.cached_in = cr;
-      const w5 = get('cache_write_5m'); if (w5 !== undefined) spec.cache_write_5m = w5;
-      const w1 = get('cache_write_1h'); if (w1 !== undefined) spec.cache_write_1h = w1;
-      pc[m] = spec;
-    }
-    const hadPc = !!origPc && Object.keys(origPc).length > 0;
-    if (anyChecked || hadPc) body.price_config = Object.keys(pc).length ? pc : {};
     // 决策接口：decisions 类型只落 decisions_path（类型本身就是声明）；
     // openai 形状渠道按开关写 decisions / decisions_path。
     const dec = dlg.querySelector('#decisions');
@@ -1168,6 +1595,25 @@ async function pageChannels(view) {
     wire(dlg, ch);
   }));
 
+  view.querySelectorAll('[data-model-probe]').forEach((button) => (button.onclick = async () => {
+    const ch = rows.find((r) => r.id === Number(button.dataset.modelProbe));
+    if (!ch || !probeChannelVisible(ch.type)) return;
+    button.disabled = true;
+    try { await openModelProbe(ch); } catch (err) { toast(err.message, 'err'); }
+    finally { button.disabled = false; }
+  }));
+
+  view.querySelectorAll('[data-image-example]').forEach((button) => (button.onclick = () => {
+    const ch = rows.find((r) => r.id === Number(button.dataset.imageExample));
+    let model;
+    try {
+      const legacy = imageConfig(ch.config).image_generation_prices ?? {};
+      model = imageExampleModel(imageChannelModels(ch.models, ch.model_mapping), new Map(Object.entries(ch.price_config || {})), legacy);
+    } catch { /* 配置尚未补齐：保留示例占位符。 */ }
+    const example = dialog('生图调用示例', `<pre class="image-example">${esc(imageExample(model))}</pre>`, () => {}, '关闭');
+    example.querySelector('[data-x]').hidden = true;
+  }));
+
   // 测试渠道：抽成一个函数，单模型渠道直接测、多模型弹窗选。
   // 要点：**无论成功失败都重拉渠道表**——测试会回写 test_time/response_time，
   // 失败时后端返回的是 HTTP 200 + success:false，而 api() 会抛异常；不用
@@ -1191,7 +1637,8 @@ async function pageChannels(view) {
     if (!ch) return;
     const models = [...new Set((ch.models || '').split(/[,\n]/).map((s) => s.trim()).filter(Boolean))];
     if (!models.length) return toast('渠道未配置模型', 'err');
-    if (models.length === 1) return runChannelTest(ch, models[0], b); // 单模型：不弹窗
+    if (ch.type === IMAGE_CHANNEL) return openImageTest(ch, models, () => pageChannels(view).catch((e) => toast(e.message, 'err')));
+    if (models.length === 1) return runChannelTest(ch, models[0], b); // 非生图单模型：不弹窗
     dialog(`测试渠道 #${ch.id} ${ch.name}`, `
       <label style="margin-top:0">模型（共 ${models.length} 个）</label>
       ${models.length > 8 ? '<input id="testFilter" placeholder="按模型名过滤…" style="margin-bottom:8px">' : ''}
@@ -1234,53 +1681,20 @@ async function loadPricing(view) {
   const dp = p.default_price || {};
   const aliases = p.alias_prefixes || [];
 
-  // v2：价格对象的每个字段都可以是数字常量或费率表达式字符串，空 = 不设置该字段。
-  const FIELDS = [
-    ['in', '输入', '输入 $/1M'],
-    ['out', '输出', '输出 $/1M'],
-    ['cached_in', '缓存读', '缓存命中（读）$/1M'],
-    ['cache_write_5m', '缓存写5m', '缓存写入 5m $/1M'],
-    ['cache_write_1h', '缓存写1h', '缓存写入 1h $/1M'],
-  ];
-
-  function mkRow(name, spec, isNew) {
-    const s = spec || {};
-    const r = { name, isNew, err: '' };
-    for (const [f] of FIELDS) r[f] = s[f] ?? '';
-    return r;
-  }
+  const modes = ['token', 'request', 'image'];
+  const mkRow = (name, spec, isNew) => ({ name, isNew, err: '', ...priceDraft(spec) });
 
   // 本地可编辑状态：合并 built_in ∪ global_overrides；所有编辑先落在 rows，点「保存全部」才提交。
+  const basePrice = (name) => Object.hasOwn(builtIn, name) ? builtIn[name] : null;
+  const loadedPrice = (name) => Object.hasOwn(loadedOverrides, name) ? loadedOverrides[name] : basePrice(name);
   const rows = [...new Set([...Object.keys(builtIn), ...Object.keys(loadedOverrides)])]
     .sort((a, b) => a.localeCompare(b))
-    .map((name) => mkRow(name, loadedOverrides[name] ?? builtIn[name], false));
+    .map((name) => mkRow(name, loadedPrice(name), false));
   const filter = { q: '', coveredOnly: false };
 
-  // 纯数字串转数字，其余按费率表达式原样保留；空 = 不设置。
-  function fieldValue(v) {
-    const t = String(v ?? '').trim();
-    if (t === '') return undefined;
-    return /^[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?$/.test(t) ? Number(t) : t;
-  }
-
-  // 行当前表示的 PriceSpec。
-  function specOf(r) {
-    const spec = {};
-    for (const [f] of FIELDS) {
-      const v = fieldValue(r[f]);
-      if (v !== undefined) spec[f] = v;
-    }
-    return spec;
-  }
-
-  function sameSpec(a, b) {
-    if (!a || !b) return false;
-    return FIELDS.every(([f]) => fieldValue(a[f]) === fieldValue(b[f]));
-  }
-
   // 会作为覆盖提交的行：不在内置表，或当前值 ≠ 内置值（「恢复默认」即清除覆盖）。
-  const isOverriding = (r) => !builtIn[r.name] || !sameSpec(specOf(r), builtIn[r.name]);
-  const rowDirty = (r) => r.isNew || !sameSpec(specOf(r), loadedOverrides[r.name] ?? builtIn[r.name]);
+  const isOverriding = (r) => !basePrice(r.name) || !samePriceSpec(draftPriceSpec(r), basePrice(r.name));
+  const rowDirty = (r) => r.isNew || !samePriceSpec(draftPriceSpec(r), loadedPrice(r.name));
 
   view.replaceChildren($(`<div>
     <div class="card">
@@ -1291,23 +1705,24 @@ async function loadPricing(view) {
         <input id="q" placeholder="按模型名过滤…" style="width:200px">
         <label style="margin:0"><input type="checkbox" id="coveredOnly" style="width:auto"> 仅看已覆盖</label>
       </div>
-      <p class="muted" style="margin:0 0 10px">生效价优先级：渠道价格覆盖（渠道页配置，仅该渠道生效）&gt; 全局覆盖（标「已覆盖」）&gt; 内置表（标「内置」）&gt; 兜底价/严格计费。
-      前缀别名：${aliases.length ? aliases.map((a) => `<code>${esc(a)}</code>`).join('、') + ' —— 请求的模型名命中前缀时先剥掉前缀再查表' : '无'}。
-      内部额度：1 美元 = ${p.quota_per_usd ?? QUOTA_PER_USD} quota。保存为<b>整包替换</b>：与内置值相同的行、被删除的行都会从覆盖里清除。</p>
+      <p class="muted" style="margin:0 0 6px">适用的渠道覆盖优先。生图没有按次或按张的渠道覆盖时，先用旧版按张价（如有），再用全局生图价。其他请求没有全局覆盖时，按内置价或兜底价计费。</p>
+      <p class="muted" style="margin:0 0 6px">按 Token 填美元 / 百万 Token；按次、按张都填固定美元单价（0 表示免费）。保存会替换全部全局覆盖；恢复默认或删除行会清除相应覆盖。</p>
+      <p class="muted" style="margin:0 0 10px">前缀别名：${aliases.length ? aliases.map((a) => `<code>${esc(a)}</code>`).join('、') + ' —— 请求的模型名命中前缀时先剥掉前缀再查表' : '无'}。
+      内部额度：1 美元 = ${p.quota_per_usd ?? QUOTA_PER_USD} quota。</p>
       <div id="tbl"></div>
     </div>
 
-    <div class="card"><h2>默认兜底价（未知模型）</h2>
+    <div class="card"><h2>Token 兜底价（未知模型）</h2>
       <div class="row">
-        <div><label style="margin:0 0 4px">输入 $/1M</label><input id="dpIn" type="number" step="any" min="0" value="${esc(dp.in ?? '')}" style="width:140px"></div>
-        <div><label style="margin:0 0 4px">输出 $/1M</label><input id="dpOut" type="number" step="any" min="0" value="${esc(dp.out ?? '')}" style="width:140px"></div>
+        <div><label for="dpIn" style="margin:0 0 4px">输入（USD / 百万 Token）</label><input id="dpIn" type="number" step="any" min="0" value="${esc(dp.in ?? '')}" style="width:140px"></div>
+        <div><label for="dpOut" style="margin:0 0 4px">输出（USD / 百万 Token）</label><input id="dpOut" type="number" step="any" min="0" value="${esc(dp.out ?? '')}" style="width:140px"></div>
         <div style="align-self:flex-end"><button type="button" id="dpClear">清除兜底价（启用严格计费）</button></div>
       </div>
-      <p class="muted" style="margin:8px 0 0">未知模型的兜底价（只支持常量）。<b>留空/清除 = 严格计费</b>：查不到价的模型直接拒绝（503 model_price_not_configured）；设置了 = 按此价记账。</p>
+      <p class="muted" style="margin:8px 0 0">兜底价只支持 Token 常量，不用于生图。<b>留空或清除</b>会启用严格计费：查不到价的模型会被拒绝（503 model_price_not_configured）。</p>
     </div>
 
-    <div class="card"><h2>费率表达式（v2）</h2>
-      <p class="muted">价格对象的每个字段（in / out / cached_in / cache_write_5m / cache_write_1h）都可以是<b>数字常量</b>或<b>费率表达式</b>字符串；单位都是美元/百万 tokens，每次请求逐字段求值。</p>
+    <div class="card"><h2>Token 费率表达式（v2）</h2>
+      <p class="muted">按 Token 的各字段（in / out / cached_in / cache_write_5m / cache_write_1h）支持<b>数字常量</b>或<b>费率表达式</b>，单位为 USD / 百万 Token，每次请求逐字段求值。按次和按张只接受固定 USD 金额。</p>
       <h2 style="margin-top:14px;font-size:13px">变量</h2>
       ${table(['变量', '含义'], [
         ['context', '本次请求的上下文长度（tokens）'],
@@ -1353,7 +1768,7 @@ async function loadPricing(view) {
     document.getElementById('editToggle').textContent = editMode ? '✅ 完成编辑' : '✏️ 编辑价格';
     document.getElementById('addModel').style.display = editMode ? '' : 'none';
     document.getElementById('saveAll').style.display = editMode ? '' : 'none';
-    for (const id of ['dpIn', 'dpOut']) document.getElementById(id).disabled = !editMode;
+    for (const id of ['dpIn', 'dpOut', 'dpClear']) document.getElementById(id).disabled = !editMode;
   };
   syncEditMode();
 
@@ -1380,16 +1795,11 @@ async function loadPricing(view) {
       : r.isNew
         ? `<input data-field="name" class="mono" value="${esc(r.name)}" placeholder="新模型名">`
         : `<span class="mono">${esc(r.name)}</span>`;
-    // 只读态：非空字段以「标签 值」串展示（表达式原样），没有输入框就不会误触。
-    const priceView = FIELDS.filter(([f]) => String(r[f] ?? '').trim() !== '')
-      .map(([f, label]) => `${label} <span class="mono">${esc(r[f])}</span>`).join(' · ') || '<span class="muted">未设置</span>';
     const priceCell = editMode
-      ? `<div class="row" style="flex-wrap:nowrap;gap:6px">
-          ${FIELDS.map(([f, ph, tip]) => `<input type="text" class="mono" data-field="${f}" value="${esc(r[f])}" placeholder="${ph}" title="${tip}；数字或费率表达式，留空 = 不设置" style="width:112px">`).join('')}
-        </div>${r.err ? `<div style="color:var(--err);font-size:12px;margin-top:4px">${esc(r.err)}</div>` : ''}`
-      : `<div style="max-width:620px">${priceView}</div>`;
+      ? `${priceControls(r, modes, r.name)}${r.err ? `<div style="color:var(--err);font-size:12px;margin-top:4px">${esc(r.err)}</div>` : ''}`
+      : priceSummary(draftPriceSpec(r));
     const act = !editMode ? '<span class="muted">—</span>'
-      : builtIn[r.name]
+      : basePrice(r.name)
         ? (overriding ? `<button data-act="restore" data-idx="${i}">恢复默认</button>` : '<span class="muted">—</span>')
         : `<button class="danger" data-act="delrow" data-idx="${i}">删除行</button>`;
     return `<tr data-idx="${i}">
@@ -1402,9 +1812,9 @@ async function loadPricing(view) {
   const renderRows = () => {
     const q = filter.q.trim().toLowerCase();
     const shown = rows.map((r, i) => ({ r, i }))
-      .filter(({ r }) => (!filter.coveredOnly || r.isNew || isOverriding(r)) && (!q || r.name.toLowerCase().includes(q)));
+      .filter(({ r }) => r.isNew || ((!filter.coveredOnly || isOverriding(r)) && (!q || r.name.toLowerCase().includes(q))));
     tbl.innerHTML = `<div class="scroll"><table><thead><tr>
-        <th>模型</th><th style="min-width:620px">价格（数字或费率表达式，留空 = 不设置）</th><th style="width:86px">状态</th><th style="width:110px">操作</th></tr></thead>
+        <th>模型</th><th style="min-width:240px">计费单位与价格</th><th style="width:86px">状态</th><th style="width:110px">操作</th></tr></thead>
       <tbody>${shown.length ? shown.map(({ r, i }) => rowHtml(r, i)).join('') : '<tr><td colspan="4" class="muted">无匹配行</td></tr>'}</tbody></table></div>`;
     saveHint.textContent = `共 ${rows.length} 个模型，${rows.filter(rowDirty).length} 行未保存`;
   };
@@ -1423,7 +1833,7 @@ async function loadPricing(view) {
   tbl.addEventListener('input', (e) => {
     if (!editMode) return;
     const field = e.target.dataset.field;
-    if (!field) return;
+    if (!field || field === 'mode') return;
     const tr = e.target.closest('tr');
     const r = rows[Number(tr?.dataset.idx)];
     if (!r) return;
@@ -1433,13 +1843,23 @@ async function loadPricing(view) {
     saveHint.textContent = `共 ${rows.length} 个模型，${rows.filter(rowDirty).length} 行未保存`;
   });
 
+  tbl.addEventListener('change', (e) => {
+    if (!editMode || e.target.dataset.field !== 'mode') return;
+    const i = Number(e.target.closest('tr')?.dataset.idx);
+    if (!rows[i]) return;
+    rows[i].mode = e.target.value;
+    rows[i].err = '';
+    renderRows();
+    tbl.querySelector(`tr[data-idx="${i}"] [data-field="mode"]`)?.focus();
+  });
+
   tbl.addEventListener('click', (e) => {
     if (!editMode) return;
     const b = e.target.closest('button[data-act]');
     if (!b) return;
     const i = Number(b.dataset.idx);
     if (b.dataset.act === 'delrow') rows.splice(i, 1);
-    else if (b.dataset.act === 'restore') Object.assign(rows[i], mkRow(rows[i].name, builtIn[rows[i].name], false));
+    else if (b.dataset.act === 'restore') rows[i] = mkRow(rows[i].name, basePrice(rows[i].name), false);
     renderRows();
   });
 
@@ -1459,7 +1879,7 @@ async function loadPricing(view) {
   };
 
   document.getElementById('saveAll').onclick = async () => {
-    const overrides = {};
+    const overrides = Object.create(null);
     const errs = [];
     const seen = new Set();
     for (const r of rows) {
@@ -1467,11 +1887,11 @@ async function loadPricing(view) {
       if (!name) { r.err = '模型名不能为空'; errs.push(r); continue; }
       if (seen.has(name)) { r.err = '模型名重复'; errs.push(r); continue; }
       seen.add(name);
-      const spec = specOf(r);
-      r.err = '';
-      // 整包替换语义：与内置值相同的行不进 overrides（含「恢复默认」=清除覆盖）。
-      // 字段级校验交给后端：纯数字串自动转数字，表达式会编译+冒烟，400 message 原样 toast。
-      if (!builtIn[name] || !sameSpec(spec, builtIn[name])) overrides[name] = spec;
+      const spec = draftPriceSpec(r);
+      r.err = validateDraftPrice(r, spec, modes, false);
+      if (r.err) { errs.push(r); continue; }
+      // 整包替换：与内置值相同的行不进 overrides（「恢复默认」清除覆盖）。
+      if (!samePriceSpec(spec, basePrice(name))) overrides[name] = spec;
     }
     const dpIn = document.getElementById('dpIn').value.trim();
     const dpOut = document.getElementById('dpOut').value.trim();
@@ -1532,13 +1952,6 @@ async function loadModelBilling(view) {
     const p2 = (n) => String(n).padStart(2, '0');
     return `${dt.getFullYear()}-${p2(dt.getMonth() + 1)}-${p2(dt.getDate())} ${p2(dt.getHours())}:${p2(dt.getMinutes())}`;
   };
-  // 字段值：数字直接显示；费率表达式字符串用 mono 截断显示（title 全文）。
-  const pcell = (spec, f) => {
-    const v = spec?.[f];
-    if (v === undefined || v === null) return '—';
-    if (typeof v === 'number') return '$' + v;
-    return `<code class="mono" title="${esc(String(v))}" style="display:inline-block;max-width:130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom">${esc(String(v))}</code>`;
-  };
   const statusTag = (m) => !m.configured ? '<span class="tag err">未配置</span>'
     : m.partially_configured ? '<span class="tag warn">部分配置</span>' : '<span class="tag ok">已配置</span>';
   const hasUnconf = models.some((m) => m.configured === false);
@@ -1547,12 +1960,12 @@ async function loadModelBilling(view) {
     if (!m) return;
     const dlg = dialog(`模型计费详情：${m.model}`, `
       ${m.price_varies ? '<p style="color:var(--warn);margin:0 0 8px">⚠ 各渠道价格不一致</p>' : ''}
-      ${table(['渠道', '类型', '启用', '声明', '上游模型', '有价', '来源', '计费名', '7天用量'], m.channels || [], (c) => `<tr>
+      ${table(['渠道', '类型', '启用', '声明', '上游模型', '价格', '来源', '计费名', '7天用量'], m.channels || [], (c) => `<tr>
         <td>${esc(c.name)}</td><td class="mono">${esc(c.type)}</td>
         <td>${c.enabled ? '<span class="tag ok">启用</span>' : '<span class="tag err">禁用</span>'}</td>
         <td>${c.declared ? '是' : '—'}</td>
         <td class="mono" style="max-width:160px;overflow:hidden;text-overflow:ellipsis">${esc(c.upstream_model || '—')}</td>
-        <td>${c.configured ? '是' : '否'}</td>
+        <td>${c.configured ? priceSummary(c.price) : '<span class="muted">未配置</span>'}</td>
         <td>${BILLING_SRC[c.source] || esc(c.source || '—')}</td>
         <td>${c.via === 'upstream' ? '上游名' : '请求名'}${c.billing_model ? ` <span class="mono">${esc(c.billing_model)}</span>` : ''}</td>
         <td>${fmtNum(c.usage?.requests)} 次 · ${fmtCost(c.usage?.cost_usd)}</td></tr>`)}
@@ -1571,7 +1984,7 @@ async function loadModelBilling(view) {
     dlg.querySelector('#gotoPrice').onclick = () => {
       dlg.close(); dlg.remove();
       location.hash = '#pricing?q=' + encodeURIComponent(m.model);
-      toast(`已切到价格页并按「${m.model}」过滤，点对应行直接改价`, 'ok');
+      toast(`已筛选「${m.model}」。点「编辑价格」修改；没有该模型时可新增。`, 'ok');
     };
   };
 
@@ -1587,8 +2000,8 @@ async function loadModelBilling(view) {
       <h2 style="color:var(--err)">有 ${unconf} 个模型没有配置价格</h2>
       <p class="muted" style="margin:0 0 6px">${d.strict_billing
         ? '严格计费已启用，没有默认价：这些模型的请求会被拒绝，用户会收到「未配置价格」(model_price_not_configured) 的错误。'
-        : `当前按兜底价 $${esc(fb?.in ?? '?')}/$${esc(fb?.out ?? '?')} 记账：这些模型先按兜底价出账，补价后自动按新价。`}</p>
-      <p class="muted" style="margin:0">处理：点「修改价格」在价格页为它配全局覆盖（数字或费率表达式），或在渠道的模型重定向里指向有价格的上游模型。</p>
+        : `Token 兜底价为 ${priceSummary(fb)}；生图必须设置适用的按次或按张价格。`}</p>
+      <p class="muted" style="margin:0">处理：点「修改价格」设置全局覆盖，或在渠道页设置覆盖、重定向到已定价的上游模型。</p>
     </div>` : ''}
 
     <div class="card">
@@ -1607,13 +2020,10 @@ async function loadModelBilling(view) {
   const renderTable = () => {
     const q = billingFilter.q.trim().toLowerCase();
     const shown = models.filter((m) => (!billingFilter.unconfOnly || m.configured === false) && (!q || m.model.toLowerCase().includes(q)));
-    tbl.innerHTML = table(['模型', '状态', '输入 $/1M', '输出 $/1M', '缓存读', '缓存写5m/1h', '特殊规则', '7天请求', '7天消费', '来源', '操作'], shown, (m) => `<tr${m.configured ? '' : ' style="background:color-mix(in srgb, var(--err) 7%, transparent)"'}>
+    tbl.innerHTML = table(['模型', '状态', '计费单位与价格', '特殊规则', '7天请求', '7天消费', '来源', '操作'], shown, (m) => `<tr${m.configured ? '' : ' style="background:color-mix(in srgb, var(--err) 7%, transparent)"'}>
       <td class="mono">${esc(m.model)}${m.active === false ? ' <span class="tag warn" title="近 7 天日志里出现，但没有启用渠道声明它">无启用渠道</span>' : ''}</td>
       <td>${statusTag(m)}</td>
-      <td>${pcell(m.price, 'in')}</td>
-      <td>${pcell(m.price, 'out')}</td>
-      <td>${pcell(m.price, 'cached_in')}</td>
-      <td>${pcell(m.price, 'cache_write_5m')} / ${pcell(m.price, 'cache_write_1h')}</td>
+      <td style="max-width:480px;overflow-wrap:anywhere">${priceSummary(m.price)}${m.price_varies ? ' <span class="tag warn">各渠道不同</span>' : ''}</td>
       <td class="muted" style="max-width:240px">${m.rules?.length ? esc(m.rules.join('、')) : '—'}</td>
       <td>${fmtNum(m.usage?.requests)}</td>
       <td>${fmtCost(m.usage?.cost_usd)}</td>

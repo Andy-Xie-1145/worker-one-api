@@ -1,16 +1,17 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { type Env, type Vars, type ChannelRow, type TokenRow, type UserRow, ChannelStatusAutoDisabled } from '../types';
 import { authenticateToken } from '../lib/auth';
+import { captureOf, captureUpstream } from '../lib/capture';
 import { getOptions, type Options } from '../lib/options';
 import { preConsume, postConsume, refund, type Usage } from '../lib/billing';
 import { registerInflight, updateInflight, deleteInflight } from '../lib/inflight';
 import {
-  calcQuota, resolvePrice, quotaToUSD, QUOTA_PER_USD,
-  resolveBillableModel, resolveRates, sameBillingIdentity, quotaFromRates,
+  resolvePrice, quotaToUSD, QUOTA_PER_USD,
+  fixedUnitQuota, resolveRates, sameBillingIdentity, quotaFromRates,
   MODEL_PRICE_NOT_CONFIGURED, type BillingIdentity, type RateSet,
 } from '../lib/pricing';
 import type { ProbeContext } from '../lib/pricing/expr';
-import { selectChannel, mapModel, parseConfig, listModels, csv, parseChannelPriceConfig, parseTokenAcl, anyChannelServes } from '../lib/channel';
+import { selectChannel, mapModel, parseConfig, listModels, listImageModels, csv, resolveChannelBilling, parseTokenAcl, anyChannelServes, channelAclModelNames, type TokenChannelAcl } from '../lib/channel';
 import { getAliasIndex, componentOf } from '../lib/alias';
 import { markRateLimited, clearRateLimit } from '../lib/cooldown';
 import {
@@ -21,7 +22,8 @@ import { alertRouteGap } from '../lib/route-alert';
 import { getAdaptor } from '../relay';
 import { type AdaptorContext, type ChatRequest, type RelayMode, type InboundRawBody, type StreamState, INBOUND_RAW, newStreamState } from '../relay/adaptor';
 import { readSSE, sseChunk, SSE_DONE, SSE_HEADERS, type SSEEvent } from '../relay/sse';
-import { estimateUsage } from '../relay/openai';
+import { estimateUsage, normalizeUsage } from '../relay/openai';
+import { deliveredImageCount, IMAGE_CHANNEL_TYPE, IMAGE_GENERATIONS_PATH, validateImageRequest } from '../relay/images';
 import { DECISIONS_PATH, SYSTEMONE_PATH, decisionsPromptPayload, decisionsSupport, estimateDecisionsUsage } from '../relay/decisions';
 import {
   ResponsesInboundError, responsesToChatRequest, chatResponseToResponses,
@@ -99,24 +101,28 @@ function tierBilling(ctx: AdaptorContext, sent: string | undefined, reported: st
 relay.get('/models', async (c) => {
   const auth = await authenticateToken(c.env, c.req.header('Authorization') ?? '');
   if ('error' in auth) return c.json(errorBody(auth.error), auth.status as 401 | 403);
-  const capability = c.req.query('capability') === 'decisions' ? 'decisions' : 'chat';
-  const options = await getOptions(c.env);
-  // decisions 类型渠道上的模型自动按决策模型分诊（与请求时分诊同一份规则）。
-  const models = filterByCapability(await listModels(c.env), capability, options, await channelDeclaredDecisionOnly(c.env));
-  const allowed = csv(auth.token.models);
-  let visible = models;
-  if (allowed.length) {
-    // 别名联通块展开：块内任一名字在令牌白名单 = 全块可见（可用别名一并列出）。
-    const index = await getAliasIndex(c.env);
-    const expanded = new Set<string>();
-    for (const name of allowed) for (const m of componentOf(index, name)) expanded.add(m);
-    visible = models.filter((m) => expanded.has(m));
-  }
+  const capability = c.req.query('capability') === 'images' ? 'images' : c.req.query('capability') === 'decisions' ? 'decisions' : 'chat';
+  const visible = await visibleModels(c.env, auth.token, capability, parseTokenAcl(auth.token.channel_acl));
   return c.json({
     object: 'list',
     data: visible.map((id) => ({ id, object: 'model', created: 1700000000, owned_by: 'one-api' })),
   });
 });
+
+async function visibleModels(env: Env, token: TokenRow, capability: 'chat' | 'decisions' | 'images', channelAcl?: TokenChannelAcl | null): Promise<string[]> {
+  const options = await getOptions(env);
+  // Discovery uses the same protocol scope and explicit image price opt-in as routing.
+  const models = capability === 'images'
+    ? await listImageModels(env, channelAcl ?? null, options)
+    : filterByCapability(await listModels(env, 'non-images'), capability, options, await channelDeclaredDecisionOnly(env));
+  const allowed = csv(token.models);
+  if (!allowed.length && !channelAcl) return models;
+  const index = await getAliasIndex(env);
+  // 块内任一名字在令牌白名单 = 全块可见（可用别名一并列出）。
+  const modelNames = allowed.length ? new Set(allowed.flatMap((name) => componentOf(index, name))) : null;
+  const routedNames = channelAcl && capability !== 'images' ? await channelAclModelNames(env, channelAcl, index) : null;
+  return models.filter((m) => (!modelNames || modelNames.has(m)) && (!routedNames || routedNames.has(m)));
+}
 relay.get('/models/:model', (c) =>
   c.json({ id: c.req.param('model'), object: 'model', created: 1700000000, owned_by: 'one-api' }),
 );
@@ -133,7 +139,7 @@ relay.get('/pricing', async (c) => {
   if ('error' in auth) return c.json(errorBody(auth.error), auth.status as 401 | 403);
   const capability = c.req.query('capability') === 'decisions' ? 'decisions' : 'chat';
   const options = await getOptions(c.env);
-  const models = filterByCapability(await listModels(c.env), capability, options, await channelDeclaredDecisionOnly(c.env));
+  const models = filterByCapability(await listModels(c.env, 'non-images'), capability, options, await channelDeclaredDecisionOnly(c.env));
   const allowed = csv(auth.token.models);
   const visible = allowed.length ? models.filter((m) => allowed.includes(m)) : models;
   return c.json({
@@ -149,13 +155,8 @@ relay.get('/pricing', async (c) => {
         model,
         object: 'model_pricing',
         source,
-        price: {
-          in: spec.in,
-          out: spec.out,
-          ...(spec.cached_in !== undefined ? { cached_in: spec.cached_in } : {}),
-          ...(spec.cache_write_5m !== undefined ? { cache_write_5m: spec.cache_write_5m } : {}),
-          ...(spec.cache_write_1h !== undefined ? { cache_write_1h: spec.cache_write_1h } : {}),
-        },
+        unit: 'mode' in spec ? (spec.mode === 'request' ? 'USD per request' : 'USD per image') : 'USD per 1M tokens',
+        price: spec,
       };
     }),
   });
@@ -207,6 +208,7 @@ relay.get('/usage', async (c) => {
 relay.post('/chat/completions', (c) => handleRelay(c, 'chat', 'chat/completions'));
 relay.post('/completions', (c) => handleRelay(c, 'completions', 'completions'));
 relay.post('/embeddings', (c) => handleRelay(c, 'embeddings', 'embeddings'));
+relay.post(`/${IMAGE_GENERATIONS_PATH}`, (c) => handleRelay(c, 'images', IMAGE_GENERATIONS_PATH));
 
 /**
  * POST /v1/decisions — OpenRouter Decisions API（Jev）。
@@ -280,13 +282,70 @@ export function geminiHandler(c: any) {
   return handleRelay(c, 'chat', 'chat/completions', 'gemini', { urlModel: model, forceStream: action === 'streamGenerateContent' });
 }
 
+async function geminiListModels(c: Context<{ Bindings: Env; Variables: Vars }>) {
+  const credential = c.req.header('Authorization') ?? c.req.header('x-goog-api-key') ?? '';
+  const auth = await authenticateToken(c.env, credential);
+  if ('error' in auth) {
+    const code = auth.status as 401 | 403;
+    return c.json({ error: { code, message: auth.error, status: code === 401 ? 'UNAUTHENTICATED' : 'PERMISSION_DENIED' } }, code);
+  }
+  const invalid = (message: string) => c.json({ error: { code: 400, message, status: 'INVALID_ARGUMENT' } }, 400);
+  const rawSize = c.req.query('pageSize') ?? '0';
+  if (!/^\d+$/.test(rawSize)) return invalid('Invalid pageSize');
+  const pageSize = Math.min(Number(rawSize) || 50, 1000);
+  const pageToken = c.req.query('pageToken');
+  let offset = 0;
+  if (pageToken) {
+    let decoded: string;
+    try { decoded = atob(pageToken); } catch { return invalid('Invalid pageToken'); }
+    const match = /^(\d+):(\d+)$/.exec(decoded);
+    if (!match || Number(match[1]) !== pageSize || !Number.isSafeInteger(Number(match[2]))) return invalid('Invalid pageToken');
+    offset = Number(match[2]);
+  }
+  const visible = await visibleModels(c.env, auth.token, 'chat', parseTokenAcl(auth.token.channel_acl));
+  const end = offset + pageSize;
+  return c.json({
+    models: visible.slice(offset, end).map((id) => ({
+      name: `models/${id}`,
+      baseModelId: id,
+      displayName: id,
+      supportedGenerationMethods: ['generateContent', 'streamGenerateContent'],
+    })),
+    ...(end < visible.length ? { nextPageToken: btoa(`${pageSize}:${end}`) } : {}),
+  });
+}
+
+relay.get('/gemini/v1beta/models', geminiListModels);
 relay.post('/gemini/v1beta/models/*', geminiHandler);
 
 /** 根级挂载（index.ts）：README 写的 /gemini/v1beta/... 走这里。 */
 export const geminiRoute = new Hono<{ Bindings: Env; Variables: Vars }>();
+geminiRoute.get('/v1beta/models', geminiListModels);
 geminiRoute.post('/v1beta/models/*', geminiHandler);
 
 type Protocol = 'openai' | 'anthropic' | 'responses' | 'gemini';
+
+type TokenQuote = { kind: 'tokens'; identity: BillingIdentity; rates: RateSet; trace?: { matchedTier?: string }; serviceTier?: string };
+type FixedQuote = { kind: 'image' | 'request'; unitQuota: number; identity: BillingIdentity; serviceTier?: string };
+type Quote = TokenQuote | FixedQuote;
+type Reserved<Q extends Quote = Quote> = Q & { amount: number; reserveRef: string; settleRef: string };
+
+function fixedBilling(quote: FixedQuote, imageCount?: number) {
+  return {
+    mode: quote.kind, unitQuota: quote.unitQuota, imageCount,
+    billingModel: quote.identity.billingModel, via: quote.identity.via, source: quote.identity.source, serviceTier: quote.serviceTier,
+  };
+}
+
+function billingFor(quote: Quote, started: number, n: number) {
+  if (quote.kind !== 'tokens') return { fixedBilling: fixedBilling(quote) };
+  const { identity, rates, trace, serviceTier } = quote;
+  return { billing: { rates, trace, serviceTier, source: identity.source, via: identity.via, billingModel: identity.billingModel, spec: identity.spec, pinTime: new Date(started), n } };
+}
+
+function sameQuote(pinned: Quote, next: Quote): boolean {
+  return pinned.kind === next.kind && pinned.serviceTier === next.serviceTier && sameBillingIdentity(pinned.identity, next.identity);
+}
 
 async function handleRelay(
   c: any,
@@ -333,6 +392,10 @@ async function handleRelay(
   } catch (e) {
     if (e instanceof ResponsesInboundError || e instanceof GeminiInboundError) return fail(e.message, 'invalid_request_error', 400);
     return fail('Request body is not valid JSON', 'invalid_request_error', 400);
+  }
+  if (mode === 'images') {
+    const error = validateImageRequest(body);
+    if (error) return fail(error, 'invalid_request_error', 400);
   }
   if (via?.urlModel) body.model = via.urlModel;
   if (via?.forceStream) body.stream = true;
@@ -423,17 +486,7 @@ async function handleRelay(
     header: (key) => c.req.header(key),
     param: (path) => pathGet(body, path),
   };
-  type Reservation = {
-    amount: number;
-    identity: BillingIdentity;
-    rates: RateSet;
-    trace?: { matchedTier?: string };
-    reserveRef: string;
-    settleRef: string;
-    /** 这次请求发往上游的档位（中继里的名字）；空 = 不带档位。费率按它求值，换渠道时它变了就重开预扣。 */
-    serviceTier?: string;
-  };
-  let reservation: Reservation | null = null;
+  let reservation: Reserved | null = null;
   // 没有预扣就没有要退的；有了就用它自己的结算 ref 退，和 postConsume 抢同一个唯一键。
   const release = async (): Promise<void> => {
     if (!reservation) return;
@@ -503,7 +556,7 @@ async function handleRelay(
     // 别名联通块展开：令牌拥有块内任一名字 = 拥有全块——请求块内任意别名都放行。
     const members = componentOf(aliasIndex, requestedModel);
     if (!members.some((m) => allowedModels.includes(m))) {
-      if (!(await anyChannelServes(c.env, members))) {
+      if (!(await anyChannelServes(c.env, members, mode === 'images' ? 'images' : 'non-images'))) {
         events.push({
           stage: 'no_channel',
           status: 503,
@@ -526,7 +579,7 @@ async function handleRelay(
 
   while (quotaAttempts < maxAttempts) {
     const attempt = round++;
-    const selection = await selectChannel(c.env, requestedModel, tried, colo, channelAcl, aliasIndex);
+    const selection = await selectChannel(c.env, requestedModel, tried, colo, channelAcl, aliasIndex, mode === 'images' ? 'images' : 'non-images');
 
     /*
      * 令牌的渠道 ACL 把候选全拒了：这是**权限问题**，必须回 403 permission_error。
@@ -626,7 +679,7 @@ async function handleRelay(
      * 所有渠道都不给才回 400——那是请求和渠道配置对不上，重试无济于事。
      * 决策必须在算费率**之前**：费率表达式里的 `service_tier` 用的是这里定下来的档位。
      */
-    const tier = decideServiceTier(
+    const tier = mode === 'images' ? { kind: 'omit' as const, tier: undefined } : decideServiceTier(
       parseServiceTierRules(parseConfig(channel)),
       [servedModel, upstreamModel, requestedModel],
       callerServiceTier,
@@ -650,7 +703,7 @@ async function handleRelay(
      * 循环必然结束。`stage: 'pricing'` 的事件让「哪个模型没配价/哪条表达式坏了」
      * 直接落在健康页里，不用开 tail 蹲现场。
      */
-    const identity = resolveBillableModel(requestedModel, upstreamModel, options, parseChannelPriceConfig(channel));
+    const identity = resolveChannelBilling(channel, requestedModel, upstreamModel, options);
     if (!identity) {
       events.push({
         stage: 'pricing',
@@ -667,27 +720,35 @@ async function handleRelay(
       pricingSkips++;
       continue;
     }
-    const ratesRes = resolveRates(
-      identity.spec,
-      { context: estimatePromptTokens(body, mode), n: typeof body.n === 'number' ? body.n : 1, service_tier: tier.tier ?? null },
-      probes,
-    );
-    if (!ratesRes.ok) {
-      events.push({
-        stage: 'pricing',
-        status: 503,
-        modelName: requestedModel,
-        upstreamModel,
-        channelId: channel.id,
-        channelType: channel.type,
-        userId: user.id,
-        attempt,
-        final: false,
-        errorCode: 'pricing_eval_failed',
-        errorText: ratesRes.error,
-      });
-      pricingSkips++;
-      continue;
+    let quote: Quote;
+    if ('mode' in identity.spec) {
+      const unitQuota = fixedUnitQuota(identity.spec);
+      if (unitQuota === null) continue; // resolveChannelBilling already validates fixed tariffs.
+      quote = { kind: identity.spec.mode, identity, unitQuota, serviceTier: tier.tier };
+    } else {
+      const ratesRes = resolveRates(
+        identity.spec,
+        { context: estimatePromptTokens(body, mode), n: typeof body.n === 'number' ? body.n : 1, service_tier: tier.tier ?? null },
+        probes,
+      );
+      if (!ratesRes.ok) {
+        events.push({
+          stage: 'pricing',
+          status: 503,
+          modelName: requestedModel,
+          upstreamModel,
+          channelId: channel.id,
+          channelType: channel.type,
+          userId: user.id,
+          attempt,
+          final: false,
+          errorCode: 'pricing_eval_failed',
+          errorText: ratesRes.error,
+        });
+        pricingSkips++;
+        continue;
+      }
+      quote = { kind: 'tokens', identity, rates: ratesRes.rates, trace: ratesRes.trace, serviceTier: tier.tier };
     }
 
     /*
@@ -695,9 +756,11 @@ async function handleRelay(
      * 结算也必须和预扣同价）；身份变了才退旧开新。服务档位同理算「身份」的一部分：
      * 两条渠道模型和价格一样、默认档位不同时，沿用旧费率就把 flex 当标准价收了。
      */
-    if (!reservation || !sameBillingIdentity(reservation.identity, identity) || reservation.serviceTier !== tier.tier) {
+    if (!reservation || !sameQuote(reservation, quote)) {
       await release();
-      const amount = estimateCharge(ratesRes.rates, body, mode, options);
+      const amount = quote.kind === 'tokens'
+        ? estimateCharge(quote.rates, body, mode, options)
+        : quote.unitQuota * (quote.kind === 'image' ? body.n ?? 1 : 1);
       const reserveRef = `pre:${token.id}:${crypto.randomUUID()}`;
       const settleRef = `fin:${reserveRef.slice(4)}`;
       const pre = await preConsume(c.env, token, user, amount, reserveRef);
@@ -705,15 +768,7 @@ async function handleRelay(
         flushEvents();
         return fail(pre.message ?? 'Insufficient quota', 'insufficient_quota', 403);
       }
-      reservation = {
-        amount,
-        identity,
-        rates: ratesRes.rates,
-        trace: ratesRes.trace.matchedTier ? { matchedTier: ratesRes.trace.matchedTier } : undefined,
-        reserveRef,
-        settleRef,
-        serviceTier: tier.tier,
-      };
+      reservation = { ...quote, amount, reserveRef, settleRef };
     }
 
     const attemptStarted = Date.now();
@@ -833,6 +888,7 @@ async function handleRelay(
   // 一个上游请求都没发出去（全部渠道被定价关卡跳过）：如实告诉用户是价格没配，
   // 而不是「渠道全部失败」——前者去价格页补一行就能修，后者只会让人去查渠道。
   if (!lastError && pricingSkips > 0) {
+    if (mode === 'images') return fail(`No channel has an image price configured for ${requestedModel}`, 'invalid_request_error', 503, MODEL_PRICE_NOT_CONFIGURED);
     if (protocol === 'anthropic') return c.json(anthropicError(`Model ${requestedModel} has no price configured (model_price_not_configured)`, 'api_error'), 503);
     if (protocol === 'gemini') return c.json({ error: { code: 503, message: `Model ${requestedModel} has no price configured (model_price_not_configured)`, status: 'UNAVAILABLE' } }, 503);
     return c.json(errorBody(`Model ${requestedModel} has no price configured (strict billing)`, 'invalid_request_error', MODEL_PRICE_NOT_CONFIGURED), 503);
@@ -922,15 +978,7 @@ interface AttemptArgs {
   /** 入站决策方言（state=systemone / input=openai）；null = 不翻译透传。 */
   decisionsDialect?: 'systemone' | 'openai' | null;
   /** 已钉住的预扣：金额、计费身份、费率与一对 pre/fin ref，见 handleRelay 那段注释。 */
-  reservation: {
-    amount: number;
-    identity: BillingIdentity;
-    rates: RateSet;
-    trace?: { matchedTier?: string };
-    reserveRef: string;
-    settleRef: string;
-    serviceTier?: string;
-  };
+  reservation: Reserved;
   started: number;
   protocol: Protocol;
   /** 活跃请求登记行的 request_id（inflight_requests），进入上游/流式阶段时更新它。 */
@@ -980,6 +1028,7 @@ async function attemptUpstream(c: any, args: AttemptArgs): Promise<AttemptResult
     else delete target.service_tier;
   }
   ctx.serviceTier = nativeTier;
+  // The dedicated Images adaptor owns the image-only wire format.
   const adaptor = getAdaptor(channel.type);
 
   /*
@@ -1035,12 +1084,23 @@ async function attemptUpstream(c: any, args: AttemptArgs): Promise<AttemptResult
   const ctrl = new AbortController();
   const headersTimer = setTimeout(() => ctrl.abort(new Error(`Upstream headers timeout (no response within ${headersMs / 1000}s)`)), headersMs);
   try {
-    upstream = await fetch(built.url, {
-      method: 'POST',
-      headers: built.headers,
-      body: built.body,
-      signal: ctrl.signal,
-    });
+    const send = () =>
+      fetch(built.url, {
+        method: 'POST',
+        headers: built.headers,
+        body: built.body,
+        signal: ctrl.signal,
+      });
+    /* 临时抓包（见 lib/capture.ts）：登记过就旁路记录这次上游尝试，语义不变。 */
+    const cap = captureOf(c.req.raw);
+    if (cap) {
+      cap.meta = { requestId, protocol, mode, requestedModel, servedModel, tokenId: token.id, tokenName: token.name, stream: Boolean(body.stream) };
+      upstream = await captureUpstream(
+        cap,
+        { channel, url: built.url, method: 'POST', headers: built.headers, body: built.body },
+        send,
+      );
+    } else upstream = await send();
   } catch (e: any) {
     const message = `fetch failed: ${e?.message ?? e}`;
     return { kind: 'error', status: 502, body: errorBody(message, 'upstream_error'), stage: 'network', errorText: `Channel ${channel.name} ${message}` };
@@ -1068,7 +1128,7 @@ async function attemptUpstream(c: any, args: AttemptArgs): Promise<AttemptResult
     return { kind: 'error', status: upstream.status, body: parsed, stage: 'upstream', errorText: text };
   }
 
-  if (!body.stream || !upstream.body) {
+  if (mode === 'images' || !body.stream || !upstream.body) {
     /*
      * 成功状态下的响应体读取/解析同样可能失败（空体、截断、非 JSON）。
      * 这类失败按 502 计入既有重试/退款路径——上游可能已经为这次生成扣了费，
@@ -1107,6 +1167,21 @@ async function attemptUpstream(c: any, args: AttemptArgs): Promise<AttemptResult
     if (inband) {
       return { kind: 'error', status: inbandFailureStatus(inband), body: inbandErrorBody(inband), stage: 'stream', errorText: String(inband.message ?? '') };
     }
+    if (mode === 'images' && reservation.kind !== 'tokens') {
+      const count = deliveredImageCount(json, body.n ?? 1);
+      if (count === null) {
+        const message = 'Upstream did not return a valid Images API response';
+        return { kind: 'error', status: 502, body: errorBody(message, 'upstream_error'), stage: 'body', errorText: message };
+      }
+      c.executionCtx.waitUntil(postConsume(c.env, {
+        token, user, channelId: channel.id, modelName: requestedModel, upstreamModel,
+        usage: normalizeUsage(json.usage), preConsumed: reservation.amount, options, elapsedMs: Date.now() - started,
+        settleRef: reservation.settleRef,
+        fixedBilling: fixedBilling(reservation, count),
+      }));
+      c.executionCtx?.waitUntil?.(deleteInflight(c.env, requestId));
+      return { kind: 'ok', response: Response.json(json, { headers: { 'X-OneAPI-Channel': String(channel.id) } }) };
+    }
     const { body: converted, usage, serviceTier: reportedTier } = adaptor.convertResponse(json, ctx);
     // 上游报告的实际服务档位（响应体，或 Gemini 的响应头）；没报告就不带，结算退回发出去的档位。
     const servedTier = reportedTier ?? headerServiceTier(upstream, ctx);
@@ -1126,7 +1201,7 @@ async function attemptUpstream(c: any, args: AttemptArgs): Promise<AttemptResult
         usage: finalUsage, preConsumed: reservation.amount, options, elapsedMs: Date.now() - started,
         settleRef: reservation.settleRef,
         ...tierBilling(ctx, reservation.serviceTier, servedTier),
-        billing: { rates: reservation.rates, source: reservation.identity.source, via: reservation.identity.via, billingModel: reservation.identity.billingModel, trace: reservation.trace, spec: reservation.identity.spec, pinTime: new Date(started), n: typeof body.n === 'number' ? body.n : 1, serviceTier: reservation.serviceTier },
+        ...billingFor(reservation, started, typeof body.n === 'number' ? body.n : 1),
       }),
     );
     c.executionCtx?.waitUntil?.(deleteInflight(c.env, requestId));
@@ -1154,7 +1229,7 @@ async function attemptUpstream(c: any, args: AttemptArgs): Promise<AttemptResult
   if (priming.kind === 'failed') {
     return { kind: 'error', status: priming.status, body: priming.body, stage: 'stream', errorText: priming.errorText };
   }
-  return { kind: 'ok', response: streamResponse(c, upstream, adaptor, ctx, args, priming) };
+  return { kind: 'ok', response: streamResponse(c, upstream, adaptor, ctx, { ...args, reservation }, priming) };
 }
 
 /**
@@ -1302,12 +1377,16 @@ function streamResponse(c: any, upstream: Response, adaptor: ReturnType<typeof g
   /** 上游报告的实际服务档位：Gemini 一上来就在响应头里给，其余方言在流里某个事件上给。 */
   let servedTier: string | undefined = headerServiceTier(upstream, ctx);
 
-  const settle = () => {
+  const settle = (completed: boolean) => {
     if (settled) return;
     settled = true;
     // 活跃登记行随流的终结一并删除（正常结束 / 上游中断 / 客户端取消都走这里）。
     // 强拆调用时这里不会执行 → 行悬挂，由 /api/inflight 的分层回收兜底。
     c.executionCtx?.waitUntil?.(deleteInflight(c.env, requestId));
+    if (reservation.kind === 'request' && !completed) {
+      c.executionCtx.waitUntil(refund(c.env, token, user, reservation.amount, reservation.settleRef));
+      return;
+    }
     const finalUsage = usage ?? estimateUsage(body, state);
     c.executionCtx.waitUntil(
       postConsume(c.env, {
@@ -1315,11 +1394,15 @@ function streamResponse(c: any, upstream: Response, adaptor: ReturnType<typeof g
         usage: finalUsage, preConsumed: reservation.amount, options, elapsedMs: Date.now() - started,
         settleRef: reservation.settleRef,
         ...tierBilling(ctx, reservation.serviceTier, servedTier),
-        billing: { rates: reservation.rates, source: reservation.identity.source, via: reservation.identity.via, billingModel: reservation.identity.billingModel, trace: reservation.trace, spec: reservation.identity.spec, pinTime: new Date(started), n: typeof body.n === 'number' ? body.n : 1, serviceTier: reservation.serviceTier },
+        ...billingFor(reservation, started, typeof body.n === 'number' ? body.n : 1),
       }),
     );
   };
 
+  let terminalSeen = false;
+  let inbandFailure: { chunk: any } | null = null;
+  let completed = false;
+  let cancelled = false;
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
       // 流式空闲超时（默认 300s 无字节才判死，UpstreamBodyIdleTimeoutSec 可调）：
@@ -1337,7 +1420,6 @@ function streamResponse(c: any, upstream: Response, adaptor: ReturnType<typeof g
        * 事件（[DONE] / response.completed / message_stop），并给上游 3 秒收尾窗口。
        */
       const GRACE_MS = 3000;
-      let terminalSeen = false;
       let graceTimer: any;
       let fireGrace: (() => void) | null = null;
       const graceP = new Promise<'grace'>((resolve) => { fireGrace = () => resolve('grace'); });
@@ -1441,7 +1523,6 @@ function streamResponse(c: any, upstream: Response, adaptor: ReturnType<typeof g
        * 客户端按码做的判定不受影响），并记一条用户可见的失败——以前这种失败一条记录都不留。
        * 一个请求只记一次。
        */
-      let inbandFailure: { chunk: any } | null = null;
       const shellInbandFailure = (chunk: any): any => {
         const err = chunk?.error;
         if (!err || typeof err !== 'object') return chunk;
@@ -1511,9 +1592,13 @@ function streamResponse(c: any, upstream: Response, adaptor: ReturnType<typeof g
           if (out.done) { armGrace(); break; } // 上游给了 [DONE]
           if (out.chunks.some(isTerminalChatChunk)) armGrace(); // finish_reason / usage 尾块
         }
-        emitSyntheticFinish();
-        finalizeTail();
+        if (!cancelled) {
+          emitSyntheticFinish();
+          finalizeTail();
+          completed = !inbandFailure && (terminalSeen || sawAnyDelta);
+        }
       } catch (e: any) {
+        if (cancelled) return;
         if (terminalSeen) {
           /*
            * 终止证据已到，随后上游断连接（"Network connection lost"）或空闲超时：
@@ -1522,6 +1607,7 @@ function streamResponse(c: any, upstream: Response, adaptor: ReturnType<typeof g
            */
           emitSyntheticFinish();
           finalizeTail();
+          completed = !inbandFailure;
         } else {
           const idle = e?.name === 'UpstreamIdleTimeoutError';
           /*
@@ -1570,13 +1656,14 @@ function streamResponse(c: any, upstream: Response, adaptor: ReturnType<typeof g
         clearTimeout(graceTimer);
         // 手动迭代器不会自动收尾：显式 return 让 readSSE 的 finally 取消上游流。
         try { await (iter as any).return?.(); } catch { /* 已关闭 */ }
-        controller.close();
-        settle();
+        if (!cancelled) controller.close();
+        settle(completed);
       }
     },
     cancel() {
-      // Client hung up mid-stream: still bill for what was produced.
-      settle();
+      cancelled = true;
+      // Preserve token usage billing; a fixed request requires a complete result.
+      settle(terminalSeen && !inbandFailure);
     },
   });
 

@@ -1,6 +1,7 @@
 import type { Env } from '../types';
 import type { Options } from './options';
 import { stripAliasPrefix } from './pricing/llm';
+import { IMAGE_CHANNEL_TYPE } from '../relay/images';
 
 /**
  * 模型能力分诊。
@@ -56,7 +57,7 @@ export async function channelDeclaredDecisionOnly(env: Env): Promise<Set<string>
               MAX(CASE WHEN c.type IN ('decisions', 'systemone') THEN 1 ELSE 0 END) AS on_decision,
               MAX(CASE WHEN c.type NOT IN ('decisions', 'systemone') THEN 1 ELSE 0 END) AS on_chat
          FROM abilities a JOIN channels c ON c.id = a.channel_id
-        WHERE a.enabled = 1 AND c.status = 1
+        WHERE a.enabled = 1 AND c.status = 1 AND c.type <> '${IMAGE_CHANNEL_TYPE}'
         GROUP BY a.model`,
     ).all<{ model: string; on_decision: number; on_chat: number }>();
     return new Set(

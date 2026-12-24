@@ -142,6 +142,11 @@ export async function postConsume(
       /** 发往上游的服务档位（没走档位为空）。只用于审计（billing_meta.requested_service_tier）。 */
       serviceTier?: string;
     };
+    /** Fixed tariffs reuse the pre-consume unit and price identity, never re-resolve the price. */
+    fixedBilling?: {
+      mode: 'image' | 'request'; unitQuota: number; imageCount?: number;
+      billingModel: string; via: 'requested' | 'upstream'; source: PriceSource; serviceTier?: string;
+    };
     /** 计费依据的档位：费率表达式里的 `service_tier`。由中继定好（见 routes/relay.ts 的 tierBilling）。 */
     billedServiceTier?: string;
     /** 上游报告的实际服务档位；与计费依据不同时另记进 billing_meta.served_service_tier。 */
@@ -150,8 +155,12 @@ export async function postConsume(
 ): Promise<number> {
   const { token, user, channelId, modelName, usage, preConsumed, options, elapsedMs } = args;
   let detail: { quota: number; source: PriceSource; trace?: ExprTrace };
-  const serviceTier = args.billedServiceTier || args.billing?.serviceTier;
-  if (args.billing) {
+  const fixed = args.fixedBilling;
+  const requestedTier = args.billing?.serviceTier ?? fixed?.serviceTier;
+  const serviceTier = args.billedServiceTier || requestedTier;
+  if (fixed) {
+    detail = { quota: fixed.unitQuota * (fixed.mode === 'image' ? fixed.imageCount ?? 0 : 1), source: fixed.source };
+  } else if (args.billing) {
     /*
      * 分档费率按上游实测 token 数重判档。预扣时的 context 只有字符估算
      * （JSON 长度÷3，中文被高估 2~3 倍），34 万 token 的中文载荷会被估过
@@ -197,8 +206,10 @@ export async function postConsume(
   const serviceTierPart = serviceTier ? `，服务档位 ${serviceTier}` : '';
   const content =
     args.content ??
-    `输入 ${usage.prompt_tokens} tokens${usage.cached_tokens ? `（缓存命中 ${usage.cached_tokens}）` : ''}${cachePart}，` +
-      `输出 ${usage.completion_tokens} tokens${pricePart}${serviceTierPart}，消耗 $${quotaToUSD(quota).toFixed(6)}${upstreamPart}`;
+    (fixed
+      ? `${fixed.mode === 'image' ? `按张计费：${fixed.imageCount} 张图片` : '按请求计费：1 次'}，消耗 $${quotaToUSD(quota).toFixed(6)}${upstreamPart}`
+      : `输入 ${usage.prompt_tokens} tokens${usage.cached_tokens ? `（缓存命中 ${usage.cached_tokens}）` : ''}${cachePart}，` +
+        `输出 ${usage.completion_tokens} tokens${pricePart}${serviceTierPart}，消耗 $${quotaToUSD(quota).toFixed(6)}${upstreamPart}`);
 
   const also: D1PreparedStatement[] = [
     env.DB.prepare('UPDATE users SET used_quota = used_quota + ? WHERE id = ?').bind(quota, user.id),
@@ -214,9 +225,13 @@ export async function postConsume(
       // 部署顺序是先迁移后发版，这里不做缺列兼容分支。
       JSON.stringify({
         pricing_version: LLM_PRICING_VERSION,
-        billing_model: args.billing?.billingModel ?? modelName,
-        source: args.billing?.source ?? detail.source,
-        via: args.billing?.via ?? null,
+        billing_model: fixed?.billingModel ?? args.billing?.billingModel ?? modelName,
+        source: detail.source,
+        via: fixed?.via ?? args.billing?.via ?? null,
+        billing_mode: fixed?.mode ?? 'token',
+        ...(fixed?.imageCount !== undefined ? { image_count: fixed.imageCount } : {}),
+        ...(fixed?.mode === 'image' ? { image_unit_quota: fixed.unitQuota } : {}),
+        ...(fixed?.mode === 'request' ? { request_count: 1, request_unit_quota: fixed.unitQuota } : {}),
         cached_tokens: usage.cached_tokens ?? 0,
         cache_write_5m_tokens: usage.cache_write_5m_tokens ?? 0,
         cache_write_1h_tokens: usage.cache_write_1h_tokens ?? 0,
@@ -225,7 +240,7 @@ export async function postConsume(
         // 服务档位：service_tier 是计费依据；requested_service_tier 是网关发往上游的；
         // served_service_tier 是上游报告实际服务的——与计费依据不同才记（被降级，或回显不可信）。
         ...(serviceTier ? { service_tier: serviceTier } : {}),
-        ...(args.billing?.serviceTier ? { requested_service_tier: args.billing.serviceTier } : {}),
+        ...(requestedTier ? { requested_service_tier: requestedTier } : {}),
         ...(args.reportedServiceTier && args.reportedServiceTier !== serviceTier ? { served_service_tier: args.reportedServiceTier } : {}),
       }),
     ),

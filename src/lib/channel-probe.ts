@@ -2,6 +2,8 @@ import type { ChannelRow } from '../types';
 import { getAdaptor } from '../relay';
 import type { AdaptorContext, BuiltRequest, ChatRequest } from '../relay/adaptor';
 import { decisionsSupport } from '../relay/decisions';
+import { IMAGE_CHANNEL_TYPE, IMAGE_GENERATIONS_PATH } from '../relay/images';
+import { mapModel, parseConfig } from './channel';
 
 /**
  * 渠道「测试」发出的**探针请求**，按渠道类型走各自的**原生协议**。
@@ -19,7 +21,7 @@ import { decisionsSupport } from '../relay/decisions';
  *
  * 唯一例外是决策两类：它们不吃 ChatRequest，按各自方言给最小决策请求体。
  */
-export type ProbeKind = 'chat' | 'responses' | 'anthropic' | 'gemini' | 'decisions' | 'systemone';
+export type ProbeKind = 'chat' | 'responses' | 'anthropic' | 'gemini' | 'decisions' | 'systemone' | 'images';
 
 export interface ProbeRequest {
   kind: ProbeKind;
@@ -30,9 +32,9 @@ export interface ProbeRequest {
   url: string;
 }
 
-/** 中枢形状的最小请求：一句话 + 1 token 输出。adaptor 会翻成各家方言。 */
+/** 文本连通性测试统一用 16 token 上限，满足 Responses 的最小值。 */
 function minimalChatRequest(model: string): ChatRequest {
-  return { model, messages: [{ role: 'user', content: 'hi' }], max_tokens: 1 };
+  return { model, messages: [{ role: 'user', content: 'hi' }], max_tokens: 16 };
 }
 
 /** 决策两类的最小合法请求体（按渠道方言）。题型用各自的是非题，最便宜。 */
@@ -60,7 +62,15 @@ export function decisionProbeBody(channel: Pick<ChannelRow, 'type'>, model: stri
  * responses / anthropic / gemini 的 buildRequest 自己拼死端点，这里填个语义名
  * 只是为了可读。
  */
-export function buildProbeRequest(channel: ChannelRow, model: string): { ok: true; probe: ProbeRequest } | { ok: false; error: string } {
+export function buildProbeRequest(channel: ChannelRow, model: string, confirmImageGeneration = false): { ok: true; probe: ProbeRequest } | { ok: false; error: string } {
+  if (channel.type === IMAGE_CHANNEL_TYPE) {
+    if (!confirmImageGeneration) return { ok: false, error: '生图测试可能产生上游费用，请在渠道页确认生成 1 张' };
+    const upstreamModel = mapModel(channel, model);
+    const built = getAdaptor(channel.type).buildRequest({ model: upstreamModel, prompt: 'A single blue paper crane on a white background', n: 1 }, {
+      channel, requestedModel: model, upstreamModel, mode: 'images', path: IMAGE_GENERATIONS_PATH, config: parseConfig(channel),
+    });
+    return { ok: true, probe: { kind: 'images', label: 'OpenAI Images', built, url: built.url } };
+  }
   const config = (() => {
     try {
       const parsed = JSON.parse(channel.config || '{}');

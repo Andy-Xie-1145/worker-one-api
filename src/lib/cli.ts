@@ -1,5 +1,5 @@
 import type { Env, TokenRow, ChannelRow } from '../types';
-import { getOptions, setOptions, DEFAULT_OPTIONS } from './options';
+import { getOptions, setOptions, DEFAULT_OPTIONS, validateDefaultPrice, validatePricingOptions } from './options';
 import { ensureOwner, invalidateTokenCache } from './auth';
 import { applyCredit, reconcile } from './ledger';
 import { rebuildAbilities, deleteAbilities, listModels, resolveTestModel, parseConfig, parseTokenAcl, validateChannelConfig } from './channel';
@@ -11,14 +11,14 @@ import { listUpstreamModels } from './upstream-models';
 import { loadModelBilling, findUnpricedChannelModels, fallbackActive } from './model-billing';
 import {
   PRICE_TABLE, DEFAULT_PRICE, ALIAS_PREFIXES, PRICE_ALIASES, QUOTA_PER_USD, quotaToUSD,
-  validatePriceSpec, resolvePrice, stripAliasPrefix, type PriceSpec,
+  validatePriceOverrides, validatePriceSpec, resolvePrice, stripAliasPrefix, type FixedPrice, type PriceSpec,
 } from './pricing/llm';
 import { TokenStatusEnabled, TokenStatusDisabled, ChannelStatusEnabled, ChannelStatusManuallyDisabled, LogTypeManage } from '../types';
 
 /** channel set 允许修改的字段 → 归一化（返回 null 表示值非法）。 */
 const CHANNEL_FIELDS: Record<string, (v: string) => unknown> = {
   name: (v) => v,
-  type: (v) => ['openai', 'openai-responses', 'anthropic', 'gemini', 'azure', 'decisions', 'systemone'].includes(v) ? v : null,
+  type: (v) => ['openai', 'openai-responses', 'openai-images', 'anthropic', 'gemini', 'azure', 'decisions', 'systemone'].includes(v) ? v : null,
   base_url: (v) => v,
   key: (v) => v,
   models: (v) => v,
@@ -267,7 +267,7 @@ async function channelCmd(env: Env, args: string[]): Promise<CliResult> {
       const flags = flagsOf(rest);
       const models = flags.get('--models') ?? '';
       if (!type || !name || !models) {
-        return { ok: false, output: '用法：channel add <类型:openai|openai-responses|anthropic|gemini|azure|decisions|systemone> <名称> <base_url> <api_key> --models m1,m2 [--priority 0] [--weight 1]（decisions/systemone = 决策接口，模型自动按决策模型计）' };
+        return { ok: false, output: '用法：channel add <类型:openai|openai-responses|openai-images|anthropic|gemini|azure|decisions|systemone> <名称> <base_url> <api_key> --models m1,m2 [--priority 0] [--weight 1]（decisions/systemone = 决策接口，模型自动按决策模型计）' };
       }
       await env.DB.prepare(
         'INSERT INTO channels (type, key, status, name, weight, priority, created_time, base_url, models) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
@@ -292,7 +292,7 @@ async function channelCmd(env: Env, args: string[]): Promise<CliResult> {
     }
     case 'price': {
       // 渠道级价格覆盖：路由到这个渠道就按这里的价（渠道 > 全局 > 内置表）。
-      // 键是请求名（渠道 models 里声明的那个名字）。
+      // 键是 model_mapping 之后的实际模型名（没映射则是请求名）。
       const id = Number(rest[0]);
       const ch = await env.DB.prepare('SELECT * FROM channels WHERE id = ?').bind(id).first<ChannelRow>();
       if (!ch) return { ok: false, output: `渠道 #${rest[0]} 不存在` };
@@ -303,20 +303,15 @@ async function channelCmd(env: Env, args: string[]): Promise<CliResult> {
       }
       let priceJson = '';
       if (raw2 !== '--clear') {
-        let parsed: Record<string, unknown>;
+        let parsed: unknown;
         try {
           parsed = JSON.parse(raw2);
         } catch {
-          return { ok: false, output: '不是合法 JSON（形状：{"请求名":{"in":1,"out":2}}，字段可写费率表达式）' };
+          return { ok: false, output: '不是合法 JSON（如 {"聊天模型":{"in":1,"out":2},"生图模型":{"mode":"image","usd":0.04}}）' };
         }
-        const out: Record<string, unknown> = {};
-        for (const [model, spec] of Object.entries(parsed)) {
-          if (spec === null) continue; // null 条目 = 删除该模型
-          const v = validatePriceSpec(spec);
-          if (!v.ok) return { ok: false, output: `模型 ${model} 的价格配置有误：${v.error}` };
-          out[model] = v.spec;
-        }
-        priceJson = Object.keys(out).length ? JSON.stringify(out) : '';
+        const result = validatePriceOverrides(parsed);
+        if (!result.ok) return { ok: false, output: result.error };
+        priceJson = Object.keys(result.overrides).length ? JSON.stringify(result.overrides) : '';
       }
       await env.DB.prepare('UPDATE channels SET price_config = ? WHERE id = ?').bind(priceJson, id).run();
       return { ok: true, output: priceJson ? `渠道 #${id}「${ch.name}」价格覆盖已更新（仅该渠道生效）` : `渠道 #${id}「${ch.name}」价格覆盖已清空（回到全局价）` };
@@ -541,6 +536,25 @@ function fmtRate(v: number | string | undefined): string {
   return typeof v === 'number' ? `$${v}` : `「${v.length > 24 ? v.slice(0, 24) + '…' : v}」`;
 }
 
+function fmtFixedPrice(spec: FixedPrice): string {
+  return `$${spec.usd}/${spec.mode === 'request' ? '次' : '张'}`;
+}
+
+function fmtPrice(spec: PriceSpec | null): string {
+  if (!spec) return '—';
+  if ('mode' in spec) return fmtFixedPrice(spec);
+  return [
+    `输入 ${fmtRate(spec.in)}`,
+    `输出 ${fmtRate(spec.out)}`,
+    `缓存命中 ${fmtRate(spec.cached_in)}`,
+    `缓存写入5m ${fmtRate(spec.cache_write_5m)}`,
+    `缓存写入1h ${fmtRate(spec.cache_write_1h)}`,
+  ].join(' / ');
+}
+
+const cliNumber = (value?: string) => value?.trim() ? Number(value) : Number.NaN;
+const PRICE_SET_USAGE = 'price set <模型> in=X out=Y [cached=Z] [cw5=A] [cw1=B] 或 price set <模型> mode=request|image usd=N';
+
 async function priceCmd(env: Env, args: string[]): Promise<CliResult> {
   const [sub, ...rest] = args;
   const options = await getOptions(env);
@@ -553,21 +567,17 @@ async function priceCmd(env: Env, args: string[]): Promise<CliResult> {
       for (const name of names) {
         if (filter && !name.toLowerCase().includes(filter)) continue;
         const { spec, source } = resolvePrice(name, options);
-        rows.push([
-          name,
-          fmtRate(spec.in),
-          fmtRate(spec.out),
-          fmtRate(spec.cached_in),
+        const fields = 'mode' in spec ? [fmtFixedPrice(spec), '—', '—', '—', '—'] : [
+          '—', fmtRate(spec.in), fmtRate(spec.out), fmtRate(spec.cached_in),
           spec.cache_write_5m !== undefined || spec.cache_write_1h !== undefined
-            ? `${fmtRate(spec.cache_write_5m)}/${fmtRate(spec.cache_write_1h)}`
-            : '—',
-          source === 'global' ? '覆盖' : source === 'builtin' ? '内置' : '默认',
-        ]);
+            ? `${fmtRate(spec.cache_write_5m)}/${fmtRate(spec.cache_write_1h)}` : '—',
+        ];
+        rows.push([name, ...fields, source === 'global' ? '覆盖' : source === 'builtin' ? '内置' : '默认']);
       }
       return {
         ok: true,
-        output: `${rows.length} 个模型（美元 / 1M tokens；缓存写入=5m/1h；基础价，不含渠道覆盖）：\n` +
-          table(['模型', '输入', '输出', '缓存命中', '缓存写入', '来源'], rows),
+        output: `${rows.length} 个模型（token 费率：美元 / 1M tokens；缓存写入=5m/1h；基础价，不含渠道覆盖）：\n` +
+          table(['模型', '固定单价', '输入', '输出', '缓存命中', '缓存写入', '来源'], rows),
       };
     }
     case 'get': {
@@ -575,20 +585,13 @@ async function priceCmd(env: Env, args: string[]): Promise<CliResult> {
       if (!model) return { ok: false, output: '用法：price get <模型名>' };
       const { spec, source } = resolvePrice(model, options);
       const sourceLabel = source === 'global' ? '覆盖' : source === 'builtin' ? '内置' : '默认';
-      const parts = [
-        `输入 ${fmtRate(spec.in)}`,
-        `输出 ${fmtRate(spec.out)}`,
-        `缓存命中 ${fmtRate(spec.cached_in)}`,
-        `缓存写入5m ${fmtRate(spec.cache_write_5m)}`,
-        `缓存写入1h ${fmtRate(spec.cache_write_1h)}`,
-      ];
-      return { ok: true, output: `${model}（${sourceLabel}）：${parts.join(' / ')}` };
+      return { ok: true, output: `${model}（${sourceLabel}）：${fmtPrice(spec)}` };
     }
     case 'set': {
       const model = rest[0];
       const kv = kvOf(rest.slice(1));
       if (!model || !kv.size) {
-        return { ok: false, output: '用法：price set <模型> in=1.32 out=3.96 [cached=0.044] [cw5=1.65] [cw1=2.64]，字段也可以写费率表达式，如 in="4 * (context > 272k ? 2 : 1)"' };
+        return { ok: false, output: `用法：${PRICE_SET_USAGE}` };
       }
       const overrides = { ...(options.ModelPriceOverride ?? {}) };
       // 旧版整笔表达式语法（expr="..."）已在 v2 移除：明确指路，不要让用户对着
@@ -596,22 +599,20 @@ async function priceCmd(env: Env, args: string[]): Promise<CliResult> {
       if (kv.has('expr')) {
         return { ok: false, output: '旧版整笔 {expr} 已移除：v2 按字段写费率表达式，如 price set m in="4 * (context > 272k ? 0.5 : 1)" out=20' };
       }
-      const spec: PriceSpec = { in: kv.get('in')!, out: kv.get('out')! };
-      if (kv.has('cached')) spec.cached_in = kv.get('cached')!;
-      if (kv.has('cw5')) spec.cache_write_5m = kv.get('cw5')!;
-      if (kv.has('cw1')) spec.cache_write_1h = kv.get('cw1')!;
+      const spec = kv.has('mode') || kv.has('usd')
+        ? { ...Object.fromEntries(kv), usd: cliNumber(kv.get('usd')) }
+        : { in: kv.get('in'), out: kv.get('out'), cached_in: kv.get('cached'), cache_write_5m: kv.get('cw5'), cache_write_1h: kv.get('cw1') };
       const v = validatePriceSpec(spec);
       if (!v.ok) return { ok: false, output: `价格配置有误：${v.error}` };
-      // 存**归一化后**的 spec：CLI 提交的都是文本，纯数字要落成数字而不是表达式
-      overrides[model] = v.spec;
-      await setOptions(env, { ModelPriceOverride: overrides });
-      return { ok: true, output: `模型 ${model} 的价格已覆盖（对全部 Key 生效；单个 Key 可用 token price 再覆盖）` };
+      // 存归一化后规格：CLI 提交的纯数字落成数字，而不是表达式。
+      await setOptions(env, { ModelPriceOverride: { ...overrides, [model]: v.spec } });
+      return { ok: true, output: `模型 ${model} 的价格已覆盖：${fmtPrice(v.spec)}（低于渠道覆盖的优先级）` };
     }
     case 'rm': {
       const model = rest[0];
       if (!model) return { ok: false, output: '用法：price rm <模型>（清除覆盖，回到内置价）' };
       const overrides = { ...(options.ModelPriceOverride ?? {}) };
-      if (!(model in overrides)) return { ok: true, output: `模型 ${model} 没有覆盖，无需清除` };
+      if (!Object.hasOwn(overrides, model)) return { ok: true, output: `模型 ${model} 没有覆盖，无需清除` };
       delete overrides[model];
       await setOptions(env, { ModelPriceOverride: overrides });
       return { ok: true, output: `模型 ${model} 的覆盖已清除，回到内置价` };
@@ -627,11 +628,11 @@ async function priceCmd(env: Env, args: string[]): Promise<CliResult> {
         return { ok: true, output: dp ? `当前兜底价 $${dp.in} / $${dp.out}（宽松计费：未定价模型按它记账）` : '未设兜底价：严格计费（未定价模型 503 model_price_not_configured）' };
       }
       const kv = kvOf(rest);
-      if (!kv.has('in') || !kv.has('out')) return { ok: false, output: '用法：price default in=1 out=3（未知模型的兜底价，只支持常量）| price default --clear（清除，启用严格计费）' };
-      const v = validatePriceSpec({ in: Number(kv.get('in')), out: Number(kv.get('out')) });
+      if (!kv.has('in') || !kv.has('out') || kv.has('mode') || kv.has('usd')) return { ok: false, output: '用法：price default in=1 out=3（未知模型的兜底价，只支持 token 常量）| price default --clear（清除，启用严格计费）' };
+      const v = validateDefaultPrice({ in: cliNumber(kv.get('in')), out: cliNumber(kv.get('out')) });
       if (!v.ok) return { ok: false, output: `兜底价有误：${v.error}` };
       await setOptions(env, { DefaultPrice: v.spec });
-      return { ok: true, output: `兜底价已设为 $${v.spec.in} / $${v.spec.out}（宽松计费）` };
+      return { ok: true, output: `兜底价已设为 ${fmtPrice(v.spec)}（宽松计费）` };
     }
     case 'aliases': {
       const prefixPart = `厂商前缀（查价前剥掉）：${ALIAS_PREFIXES.join('  ')}`;
@@ -642,7 +643,7 @@ async function priceCmd(env: Env, args: string[]): Promise<CliResult> {
       return { ok: true, output: prefixPart + aliasPart };
     }
     default:
-      return { ok: false, output: '用法：price list [过滤] | get <模型> | set <模型> in=X out=Y [cached=Z] [cw5=A] [cw1=B] | rm <模型> | default in=X out=Y | aliases' };
+      return { ok: false, output: `用法：price list [过滤] | price get <模型> | ${PRICE_SET_USAGE} | price rm <模型> | price default in=X out=Y | price aliases` };
   }
 }
 
@@ -654,7 +655,7 @@ async function billingCmd(env: Env, args: string[]): Promise<CliResult> {
 
   if (sub === 'check') {
     // 部署前自检：严格/宽松模式 + 启用渠道上的未定价组合。与 npm run audit:llm-billing 同源。
-    const channels = await env.DB.prepare('SELECT id, name, type, status, models, model_mapping FROM channels ORDER BY id').all<ChannelRow>();
+    const channels = await env.DB.prepare('SELECT id, name, type, status, models, model_mapping, config, price_config FROM channels ORDER BY id').all<ChannelRow>();
     const unpriced = findUnpricedChannelModels(channels.results ?? [], options);
     const strict = !fallbackActive(options);
     const lines = [
@@ -682,12 +683,12 @@ async function billingCmd(env: Env, args: string[]): Promise<CliResult> {
     if (!row) return { ok: false, output: `模型 ${model} 不在报表里（未被启用渠道声明，近 7 天也没有日志）` };
     const lines = [
       `${model}：${row.configured ? '已配置' : row.partially_configured ? '部分配置' : '未配置'}${row.active ? '' : '（无启用渠道声明，仅近 7 天日志）'}`,
-      `价格：输入 ${fmtRate(row.price?.in)} / 输出 ${fmtRate(row.price?.out)} / 缓存读 ${fmtRate(row.price?.cached_in)} / 写5m ${fmtRate(row.price?.cache_write_5m)} / 写1h ${fmtRate(row.price?.cache_write_1h)}${row.price_varies ? '（⚠ 各渠道价格不一致）' : ''}`,
+      `价格：${fmtPrice(row.price)}${row.price_varies ? '（⚠ 各渠道价格不一致）' : ''}`,
       `规则：${row.rules.length ? row.rules.join('；') : '—'}`,
       `7 天：${row.usage.requests} 次 / ${row.usage.prompt_tokens}+${row.usage.completion_tokens} tokens / $${row.usage.cost_usd.toFixed(4)}` +
         (row.usage.cache_hit_rate !== null ? ` / 缓存命中 ${(row.usage.cache_hit_rate * 100).toFixed(1)}%` : ' / 缓存未知'),
       ...row.channels.map((ch) =>
-        `  - #${ch.id}「${ch.name}」${ch.type} ${ch.enabled ? '启用' : '停用'}${ch.declared ? '' : '（仅日志）'} 上游=${ch.upstream_model} 有价=${ch.configured ? '是' : '否'} 来源=${ch.source ?? '—'}（按${ch.via === 'upstream' ? '上游名' : '请求名'}）`),
+        `  - #${ch.id}「${ch.name}」${ch.type} ${ch.enabled ? '启用' : '停用'}${ch.declared ? '' : '（仅日志）'} 上游=${ch.upstream_model} 有价=${ch.configured ? '是' : '否'} 来源=${ch.source ?? '—'}（按${ch.via === 'upstream' ? '上游名' : '请求名'}）${ch.price && 'mode' in ch.price ? ` 单价=${fmtFixedPrice(ch.price)}` : ''}`),
     ];
     return { ok: true, output: lines.join('\n') };
   }
@@ -698,11 +699,12 @@ async function billingCmd(env: Env, args: string[]): Promise<CliResult> {
     const rows: string[][] = [];
     for (const m of report.models) {
       if (filter && !m.model.toLowerCase().includes(filter)) continue;
+      const p = m.price;
+      const fields = p && 'mode' in p ? [fmtFixedPrice(p), '—', '—'] : ['—', fmtRate(p?.in), fmtRate(p?.cached_in)];
       rows.push([
         m.model,
         m.configured ? '✓' : m.partially_configured ? '部分' : '✗',
-        fmtRate(m.price?.in),
-        fmtRate(m.price?.cached_in),
+        ...fields,
         m.usage.requests ? String(m.usage.requests) : '—',
         m.usage.requests ? `$${m.usage.cost_usd.toFixed(4)}` : '—',
         (m.sources ?? []).join('/') || '—',
@@ -711,7 +713,7 @@ async function billingCmd(env: Env, args: string[]): Promise<CliResult> {
     const head =
       `模型 ${report.totals.models} 个，未配置 ${report.totals.unconfigured}；近 7 天 ${report.totals.requests} 次 / $${report.totals.cost_usd.toFixed(4)}；` +
       (report.strict_billing ? '严格计费（未定价拒绝）' : '宽松计费（有兜底价）');
-    return { ok: true, output: `${head}\n` + table(['模型', '状态', '输入', '缓存读', '7天请求', '7天消费', '来源'], rows) };
+    return { ok: true, output: `${head}\n` + table(['模型', '状态', '固定单价', '输入', '缓存读', '7天请求', '7天消费', '来源'], rows) };
   }
 
   return { ok: false, output: '用法：billing list [过滤] | billing get <模型名> | billing check' };
@@ -736,7 +738,9 @@ async function optCmd(env: Env, args: string[]): Promise<CliResult> {
       // JSON 值优先（数组/对象/布尔），否则按字符串。
       try { patch[k] = JSON.parse(raw2); } catch { patch[k] = raw2; }
     }
-    await setOptions(env, patch);
+    const validated = validatePricingOptions(patch);
+    if (!validated.ok) return { ok: false, output: validated.error };
+    await setOptions(env, validated.patch);
     return { ok: true, output: `已保存：${Object.keys(patch).join(', ')}` };
   }
   return { ok: false, output: '用法：opt list | opt set key=value...' };
@@ -855,8 +859,8 @@ function helpText(command?: string): string {
     '',
     'channel price <id> [JSON | --clear]',
     '  该渠道的价格覆盖，仅此渠道生效。优先级：渠道 > 全局覆盖 > 内置表 > 兜底价。',
-    '  JSON 形状：{"请求名": {"in":X,"out":Y,"cached_in"?:Z,"cache_write_5m"?:A,"cache_write_1h"?:B}}',
-    '  键是渠道 models 里写的名字（请求名）；字段值可写费率表达式（见 help price）。',
+    '  JSON 形状：{"聊天模型":{"in":X,"out":Y},"按次模型":{"mode":"request","usd":N},"生图模型":{"mode":"image","usd":N}}',
+    '  键是映射后的实际模型名（无映射时是请求名）。token 费率可写表达式（见 help price）。',
     '  路由到本渠道就按这里的价；换渠道时预扣自动退旧开新，渠道间价差不串账。',
     '  不带参数查看当前覆盖；--clear 清空（回到全局价）。',
     '  例：channel price 1 \'{"z-ai/glm-5.3-flash":{"in":0.1,"out":0.5,"cached_in":0.02}}\'',
@@ -945,12 +949,12 @@ function helpText(command?: string): string {
   ].join('\n');
 
   const price = [
-    '──────── 价格（price，美元 / 1M tokens）',
+    '──────── 价格（price，美元 / 百万 token、/次或/张）',
     '',
     '价格优先级：渠道覆盖（channel price）> 全局覆盖（本组命令）> 内置表 > 兜底价。',
     '',
     'price list [过滤]',
-    '  价格总表（内置 + 全局覆盖），列：输入/输出/缓存读/缓存写 5m与1h/来源。',
+    '  价格总表（内置 + 全局覆盖）：固定单价或输入/输出/缓存费率，以及来源。',
     '  这是**基础价**——不含渠道覆盖；过滤为子串匹配。',
     '',
     'price get <模型>',
@@ -959,6 +963,9 @@ function helpText(command?: string): string {
     'price set <模型> in=X out=Y [cached=Z] [cw5=A] [cw1=B]',
     '  设全局覆盖（对全部渠道生效，直到被渠道价盖住）。字段也可写费率表达式：',
     '  price set my-model in="4 * (context > 272k ? 2 : 1)" out=20',
+    'price set <模型> mode=request|image usd=N',
+    '  固定美元单价：request 按成功请求计，image 按生图接口实际交付张数计；0 表示免费。',
+    '  例：price set my-image-model mode=image usd=0.04',
     '',
     'price rm <模型>',
     '  清除该模型的全局覆盖，回到内置价。',
@@ -966,7 +973,7 @@ function helpText(command?: string): string {
     'price default',
     '  查看当前兜底价与计费模式（宽松 / 严格）。',
     'price default in=X out=Y',
-    '  设兜底价（宽松计费：未定价模型按它记账，默认 $1/$3）。',
+    '  设 token 常量兜底价（宽松计费：未定价模型按它记账，默认 $1/$3）。',
     'price default --clear',
     '  清除兜底价 = 启用严格计费：查不到价的请求直接 503 model_price_not_configured',
     '  （不调上游、不预扣）。补价或设回兜底价即可恢复。',

@@ -9,6 +9,7 @@
 import assert from 'node:assert/strict';
 import worker from '../src/index';
 import { resolveTestModel } from '../src/lib/channel';
+import { buildProbeRequest } from '../src/lib/channel-probe';
 
 const tests: Array<[string, () => Promise<void> | void]> = [];
 const test = (name: string, fn: () => Promise<void> | void) => tests.push([name, fn]);
@@ -193,6 +194,36 @@ test('端点：成功消息带耗时，并回写 response_time', async () => {
 
 /* ------------------------------------- 探针按渠道类型走原生协议（不是一律 chat） */
 
+test('文本渠道连通性测试按原生字段发送 16 token 输出上限', async () => {
+  const cases: Array<[string, (body: any) => number]> = [
+    ['openai', (body) => body.max_tokens],
+    ['azure', (body) => body.max_tokens],
+    ['openai-responses', (body) => body.max_output_tokens],
+    ['anthropic', (body) => body.max_tokens],
+    ['gemini', (body) => body.generationConfig?.maxOutputTokens],
+  ];
+  const original = globalThis.fetch;
+  let sent: any;
+  globalThis.fetch = (async (_url: any, init: any) => {
+    sent = JSON.parse(init.body);
+    if (sent.max_output_tokens < 16) {
+      return Response.json({ error: { code: 'integer_below_min_value', param: 'max_output_tokens' } }, { status: 400 });
+    }
+    return Response.json({});
+  }) as any;
+  try {
+    for (const [type, outputLimit] of cases) {
+      sent = undefined;
+      const env = makeEnv({ ...CHANNEL, type });
+      const res = await (await call(env, 6, { body: { model: 'gpt-a' } })).json() as any;
+      assert.equal(outputLimit(sent), 16, type);
+      assert.equal(res.success, true, `${type}: ${res.message}`);
+    }
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
 test('探针：openai-responses 渠道打 /responses（body 是 input，不是 messages）', async () => {
   const CH = { ...CHANNEL, id: 11, type: 'openai-responses', base_url: 'https://api.openai.com/v1', models: 'gpt-6-sol' };
   const env: any = makeEnv(CH);
@@ -277,6 +308,18 @@ test('探针：decisions 渠道打 {base}/decisions，body 是 input+questions �
   }
 });
 
+test('System One channel type selects state/questions format independent of host', () => {
+  const CH = { ...CHANNEL, id: 18, type: 'systemone', base_url: 'https://integrate.api.nvidia.com/v1', models: 'nvidia-model' } as any;
+  const probe = buildProbeRequest(CH, 'nvidia-model');
+  assert.equal(probe.ok, true);
+  if (!probe.ok) return;
+  assert.equal(probe.probe.url, 'https://integrate.api.nvidia.com/v1/systemone');
+  const payload = JSON.parse(probe.probe.built.body);
+  assert.equal(payload.state, 'ping');
+  assert.deepEqual(payload.questions, { ok: { type: 'noul', instructions: 'Is this a test request?' } });
+  assert.equal(payload.input, undefined);
+});
+
 test('探针：systemone 渠道打 {base}/systemone，body 是 state+questions 对象（题型 noul）', async () => {
   const CH = { ...CHANNEL, id: 15, type: 'systemone', base_url: 'https://api.typesafe.ai/v1', models: 'jev-latest' };
   const env: any = makeEnv(CH);
@@ -313,6 +356,84 @@ test('探针：失败消息带协议标签、真实出站 URL 与 HTTP 状态', 
   } finally {
     globalThis.fetch = original;
   }
+});
+
+test('生图测试须显式确认；只向当前渠道请求映射后模型的 1 张图，并返回预览', async () => {
+  const env = makeEnv({ ...CHANNEL, type: 'openai-images', models: 'paint', model_mapping: '{"paint":"gpt-image-2"}' });
+  const original = globalThis.fetch;
+  const calls: Array<{ url: string; init?: RequestInit }> = [];
+  const image = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aZRkAAAAASUVORK5CYII=';
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), init });
+    return Response.json({ data: [{ b64_json: image }] });
+  };
+  try {
+    const ordinary = await (await call(env, 6, { body: { model: 'paint' } })).json() as any;
+    assert.equal(ordinary.success, false);
+    assert.equal(calls.length, 0);
+    assert.equal((await call(env, 6, { body: { model: 'elsewhere', confirm_image_generation: true } })).status, 400);
+    const result = await (await call(env, 6, { body: { model: 'paint', confirm_image_generation: true, n: 7 } })).json() as any;
+    assert.equal(result.success, true, result.message);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, 'https://up.test/v1/images/generations');
+    assert.equal(new Headers(calls[0].init?.headers).get('Authorization'), 'Bearer upstream-secret');
+    const request = JSON.parse(String(calls[0].init?.body));
+    assert.equal(request.model, 'gpt-image-2');
+    assert.equal(request.n, 1);
+    assert.ok(request.prompt && !request.messages && !request.stream);
+    assert.deepEqual(result.data.image, { b64_json: image });
+    assert.equal(typeof result.data.elapsed_ms, 'number');
+  } finally { globalThis.fetch = original; }
+});
+
+test('生图测试保留网络异常和底层原因，以及上游 HTTP 错误正文；不回显渠道 Key', async () => {
+  const env = makeEnv({ ...CHANNEL, type: 'openai-images', models: 'paint', model_mapping: '{"paint":"gpt-image-2"}' });
+  const original = globalThis.fetch;
+  let mode = 'network';
+  let requests = 0;
+  globalThis.fetch = async () => {
+    requests++;
+    if (mode === 'network') throw new TypeError('fetch failed', { cause: new Error('getaddrinfo ENOTFOUND up.test') });
+    return new Response('{"error":{"message":"Unknown image model","code":"model_not_found","key":"upstream-secret"}}', {
+      status: 422, headers: { 'x-request-id': 'image-request-123' },
+    });
+  };
+  try {
+    const init = { body: { model: 'paint', confirm_image_generation: true } };
+    const failed = await (await call(env, 6, init)).json() as any;
+    mode = 'http';
+    const rejected = await (await call(env, 6, init)).json() as any;
+    assert.equal(requests, 2);
+    assert.equal(failed.success, false);
+    assert.match(failed.message, /TypeError: fetch failed/);
+    assert.match(failed.message, /ENOTFOUND up\.test/);
+    assert.match(failed.message, /POST https:\/\/up\.test\/v1\/images\/generations/);
+    assert.match(failed.message, /gpt-image-2/);
+    assert.equal(rejected.success, false);
+    assert.match(rejected.message, /HTTP 422/);
+    assert.match(rejected.message, /image-request-123/);
+    assert.match(rejected.message, /"code":"model_not_found"/);
+    assert.doesNotMatch(rejected.message, /upstream-secret/);
+  } finally { globalThis.fetch = original; }
+});
+
+test('生图重定向显示跳转目标但不跟随，也不回显签名参数', async () => {
+  const env = makeEnv({ ...CHANNEL, type: 'openai-images', models: 'paint' });
+  const original = globalThis.fetch;
+  let attempts = 0;
+  globalThis.fetch = async (_url, init) => {
+    attempts++;
+    assert.equal(init?.redirect, 'manual');
+    return new Response('Moved temporarily', { status: 307, headers: { location: '/api/v1/images/generations?token=signed-secret' } });
+  };
+  try {
+    const result = await (await call(env, 6, { body: { model: 'paint', confirm_image_generation: true } })).json() as any;
+    assert.equal(attempts, 1);
+    assert.equal(result.success, false);
+    assert.match(result.message, /HTTP 307/);
+    assert.match(result.message, /重定向（未跟随）：https:\/\/up\.test\/api\/v1\/images\/generations/);
+    assert.doesNotMatch(result.message, /signed-secret/);
+  } finally { globalThis.fetch = original; }
 });
 
 // ---------------------------------------------------------------- runner

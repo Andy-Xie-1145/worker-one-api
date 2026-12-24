@@ -106,8 +106,10 @@ curl https://<你的站点>/v1/chat/completions \
 |---|---|---|
 | `POST /v1/chat/completions` | OpenAI Chat | `Authorization: Bearer sk-…` |
 | `POST /v1/responses` | OpenAI Responses | 同上 |
+| `POST /v1/images/generations` | OpenAI 生图（非流式） | 同上 |
 | `POST /v1/messages`、`POST /api/anthropic/v1/messages` | Anthropic Messages | `x-api-key`（也接受 `Authorization`） |
 | `POST /gemini/v1beta/models/{model}:generateContent`（`:streamGenerateContent?alt=sse`） | Gemini | `x-goog-api-key` |
+| `GET /gemini/v1beta/models`（`pageSize` / `pageToken`） | Gemini 模型列表 | `x-goog-api-key`（也接受 `Authorization: Bearer sk-…`） |
 | `POST /v1/decisions`、`POST /v1/systemone` | 决策协议 | `Authorization: Bearer sk-…` |
 | `GET /v1/models`（`?capability=decisions`） | 模型列表（决策模型默认不出现） | 同上 |
 | `GET /v1/pricing` / `GET /v1/usage` | 当前 Key 的生效价格 / 用量 | 同上 |
@@ -118,7 +120,27 @@ Anthropic SDK 的 base URL：`https://<站点>` 或 `https://<站点>/api/anthro
 决策渠道的出站地址是 `{base_url}/{端点名}`，版本段属于 `base_url`，可用
 `config.decisions_path` 覆盖；两个入站决策方言自动识别、互相翻译。
 
+### OpenAI 生图
+
+向 `POST /v1/images/generations` 发送含 `model` 和 `prompt` 的 JSON。`n` 默认 1，可填 1–10；`size`、`quality`、`response_format` 等参数交给上游校验。网关保留上游 JSON 中的图片 Base64 或 URL。
+
+在渠道类型中选择 **OpenAI Images（生图）**（`openai-images`）。该类型只处理 Images，不承接聊天。`GET /v1/models?capability=images` 列出对此令牌可用且已配置按次或按张价的模型。渠道列表的「测试」需选模型并确认，只向当前渠道生成 1 张图；成功时显示预览和耗时，失败时显示脱敏错误详情。测试不扣网关令牌额度，但上游可能收费。「调用示例」不发送请求。
+
 ## 计费
+
+在后台「价格」设置模型的全局价，在「渠道 → 编辑 → 渠道价格覆盖」覆盖。每个请求只使用一种计费方式，不叠加：
+
+| 方式 | 价格配置示例 | 结算 |
+|---|---|---|
+| 按 Token | `{"in":1.32,"out":3.96}` | 单位为美元／百万 Token，继续支持缓存价及费率表达式 |
+| 按请求 | `{"mode":"request","usd":0.02}` | 成功请求收一次，不随 Token 数、`n` 或图片张数变化；失败退款 |
+| 按图片 | `{"mode":"image","usd":0.04}` | 仅生图渠道，按请求 `n` 预扣，按实际返回的有效张数结算；不区分尺寸和质量 |
+
+生图按「渠道固定价 → 旧配置 `config.image_generation_prices` → 全局固定价」继承，键为映射后的上游模型名。没有适用固定价就不转发；显式 `0` 表示免费。全局的兜底价仍只用于 Token，生图不继承它。普通调用的 `GET /v1/pricing` 返回基础价，实际渠道覆盖请在后台查看。
+
+账本以美元结算（$1 = 500,000 quota）。人民币报价录入时默认用 **1 USD = 6.7 CNY** 换算，例如 ¥0.01/张填 `$0.00149253731343`/张，结算按额度精度为每张 746 quota。不自动追踪市场汇率，修改换算口径不会改写已保存的价格。
+
+Token 计费公式：
 
 ```
 quota = ceil( (fresh×in + 缓存读×cached + 写5m×cw5 + 写1h×cw1 + out×out) / 1e6 × 500000 )
@@ -229,6 +251,7 @@ opt list|set                                            status / models / owner 
 
 - 健康页：各渠道成败、延迟分位、冷却/熔断状态、最近失败事件（含上游原文）。
 - 模型计费页：每个模型的生效价格与来源、近 7 天用量、缓存命中率、未定价警告。
+- 模型指纹探针（见 [配置说明](./docs/model-probes.md)）：全局 `MODEL_PROBE_ENABLED` 默认为 `0`，逐渠道/模型也要显式开启，未设置邮件与 scorer secrets 时不会调度运行。
 - 定时任务：每日账本自检（有偏差才告警）；每 5 分钟回收无人认领的预扣、恢复路由缺口。
 - 部署前检查：`npm run audit:llm-billing`（启用渠道上有未定价模型即非零退出）；
   `npm run test:d1`（本地迁移与远端一致）。
@@ -256,7 +279,8 @@ opt list|set                                            status / models / owner 
   OpenAI / Responses / Gemini 渠道。
 - Gemini 流式仅支持 `streamGenerateContent?alt=sse`（官方 SDK 默认行为）。
 - 决策接口不支持流式（`stream: true` 直接 400）。
-- 未实现图片生成；`/v1/embeddings` 仅对支持该端点的上游有效。
+- 生图仅支持非流式；未接入图片编辑或 Gemini / Imagen 原生图片输出。
+- `/v1/embeddings` 仅对支持该端点的上游有效。
 
 ## 开发
 
@@ -269,5 +293,5 @@ npm test                        # 32 个套件：协议转换、计费、表达�
 
 ## 许可证
 
-AGPL-3.0。语义灵感来自
+本版本采用 [AGPLNC-1.0](LICENSE)（`LicenseRef-PerryLink-AGPLNC-1.0`，详见 [NOTICE](NOTICE)）。该协议基于 AGPL-3.0 保留强传染与网络服务开源义务，并附加 No-Claude 限制条款（排除 Anthropic, PBC 及其关联方）。此前已按 AGPL-3.0 发布的版本仍适用原协议。语义灵感来自
 [songquanpeng/one-api](https://github.com/songquanpeng/one-api)（MIT），不含其代码。

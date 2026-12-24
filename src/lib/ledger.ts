@@ -40,17 +40,7 @@ export type ApplyCreditResult =
   | { ok: true; balance: number; duplicate: true }
   | { ok: false; reason: 'insufficient' | 'no_such_user'; balance?: number };
 
-/**
- * The single entry point for every change to a user's balance.
- *
- * Correctness rests on one rule: the balance is read and written by the *same*
- * statement, so concurrent requests cannot both pass a check and both debit.
- * Never reintroduce a read-then-write here.
- *
- * D1 has no explicit transactions, and `batch()` does not roll back when a
- * conditional UPDATE simply matches zero rows — so the guarded update must run
- * on its own and be inspected before anything else is committed.
- */
+/** Commit the ledger, balance, and caller statements in one D1 transaction. */
 export async function applyCredit(env: Env, args: ApplyCreditArgs): Promise<ApplyCreditResult> {
   const { userId, delta, reason, ref = '', also = [], amountMinor = 0 } = args;
   const currency = args.currency || 'USD';
@@ -62,55 +52,37 @@ export async function applyCredit(env: Env, args: ApplyCreditArgs): Promise<Appl
     return { ok: true, balance, duplicate: true };
   }
 
-  // `RETURNING` gives us the post-update balance without a second read, so the
-  // number written to the ledger is exactly what the UPDATE produced.
-  const sql = guard
-    ? 'UPDATE users SET quota = quota + ?1 WHERE id = ?2 AND quota + ?1 >= 0 RETURNING quota'
-    : 'UPDATE users SET quota = quota + ?1 WHERE id = ?2 RETURNING quota';
-
-  const row = await env.DB.prepare(sql).bind(delta, userId).first<{ quota: number }>();
-  if (!row) {
-    // Either the user is gone or the guard rejected the debit. Distinguish them
-    // so callers can report something useful.
-    const exists = await env.DB.prepare('SELECT quota FROM users WHERE id = ?').bind(userId).first<{ quota: number }>();
-    if (!exists) return { ok: false, reason: 'no_such_user' };
-    return { ok: false, reason: 'insufficient', balance: exists.quota };
-  }
-
+  // A rejected guard or missing user produces NULL balance_after. Its existing
+  // NOT NULL constraint aborts the entire batch, including caller statements.
+  // The unique ref is claimed before any balance or caller side effects run.
   const stmts = [
     env.DB.prepare(
-      'INSERT INTO credits (user_id, delta, reason, ref, balance_after, created_at, currency, rate_e4, amount_minor) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-    ).bind(
-      userId,
-      delta,
-      reason,
-      ref,
-      row.quota,
-      Math.floor(Date.now() / 1000),
-      currency,
-      rateE4,
-      amountMinor,
-    ),
+      `INSERT INTO credits (user_id, delta, reason, ref, balance_after, created_at, currency, rate_e4, amount_minor)
+       VALUES (?1, ?2, ?3, ?4,
+         (SELECT quota + ?2 FROM users WHERE id = ?1${guard ? ' AND quota + ?2 >= 0' : ''}),
+         ?5, ?6, ?7, ?8)`,
+    ).bind(userId, delta, reason, ref, Math.floor(Date.now() / 1000), currency, rateE4, amountMinor),
+    env.DB.prepare('UPDATE users SET quota = quota + ?1 WHERE id = ?2 RETURNING quota').bind(delta, userId),
     ...also,
   ];
   try {
-    await env.DB.batch(stmts);
+    const results = await env.DB.batch(stmts);
+    const row = results[1]?.results?.[0] as { quota: number } | undefined;
+    if (!row) throw new Error('Atomic credit batch did not return the updated balance');
+    return { ok: true, balance: row.quota };
   } catch (error) {
-    /*
-     * 并发同 ref 的自愈：去重检查和余额 UPDATE 之间存在毫秒级窗口——两个同 ref
-     * 的调用可能都通过了检查、都改了余额，然后只有一个 INSERT 能挤进唯一索引。
-     * 撞索引的这一笔把余额**反向补回**，让"账本行唯一 ⇒ 余额只动一次"在竞态后
-     * 依然成立（漂移只存在于窗口内的瞬态，reconcile 不再看到永久偏差）。
-     */
     if (ref && isUniqueViolation(error)) {
-      await env.DB.prepare('UPDATE users SET quota = quota - ?1 WHERE id = ?2').bind(delta, userId).run();
       const balance = await getBalance(env, userId);
       return { ok: true, balance, duplicate: true };
     }
+    const message = error instanceof Error ? `${error.message} ${(error.cause as Error | undefined)?.message ?? ''}` : String(error);
+    if (/NOT NULL constraint failed:\s*credits\.balance_after\b/i.test(message)) {
+      const exists = await env.DB.prepare('SELECT quota FROM users WHERE id = ?').bind(userId).first<{ quota: number }>();
+      if (!exists) return { ok: false, reason: 'no_such_user' };
+      return { ok: false, reason: 'insufficient', balance: exists.quota };
+    }
     throw error;
   }
-
-  return { ok: true, balance: row.quota };
 }
 
 /**
@@ -153,31 +125,11 @@ export type ApplyCreditGatedResult =
   | { applied: false; duplicate: true };
 
 /**
- * 一次**同生共死**的余额变动。
- *
- * 和 `applyCredit()` 的区别只有一个，但那一个很关键：这里**账本行先插、其余全部门控
- * 在它身上**，而不是先动余额再补账本行。
- *
- * ```sql
- * ① INSERT INTO credits ... SELECT ... FROM users u WHERE u.id = ? AND <守门条件>
- * ② UPDATE users SET quota = quota + ? WHERE id = ? AND EXISTS(credits.ref)
- * ③ <also>                                          ... AND EXISTS(credits.ref)
- * ```
- *
- * 换来三件事：
- *
- * 1. **`credits.ref` 成了真正的序列化器。** `applyCredit()` 的去重是 check-then-act
- *    （先 SELECT 再 UPDATE 再 INSERT），并发的两个相同 ref 会双双移动余额，只有第二条
- *    INSERT 撞唯一索引。这里重复的 ref 在**第一条语句**就撞索引抛错，②③ 根本不会跑。
- * 2. **任何前缀提交都不会把账写坏。** D1 的 batch 在本地是一个事务（miniflare 走
- *    `state.storage.transactionSync`），但**类型声明里对原子性只字未提，生产行为本地
- *    无从证实**——所以这里不把它当契约。就算只提交了 ①，结果也只是"账本说扣了、余额
- *    没动"，`reconcile()` 当场报漂移，重放整段又是幂等的。绝不会出现反过来的那种：
- *    钱动了却没有账本行——那种没有任何线索能查。
- * 3. **`balance_after` 算得对。** ① 在 ② 之前跑，`u.quota + delta` 正是这笔之后的余额。
- *
- * 「有没有插进去」用 `RETURNING id` 判断，不看 `meta.changes`：meta 里有哪些字段是驱动的
- * 实现细节（wrangler CLI 就不给 changes），返回的行是 SQL 层面的事实。
+ * Commit a guarded credit together with caller CAS and dependent statements.
+ * D1 batch executes these statements transactionally. The non-empty unique ref
+ * serializes competing settlement and recovery attempts. Dependent statements
+ * require the credit row, so a rejected guard leaves them unchanged.
+ * RETURNING id reports whether this batch inserted the credit.
  */
 export async function applyCreditGated(env: Env, args: ApplyCreditGatedArgs): Promise<ApplyCreditGatedResult> {
   const { userId, delta, reason, ref, guardSql, guardBinds = [], before = [], also = [], amountMinor = 0 } = args;
@@ -210,14 +162,10 @@ export async function applyCreditGated(env: Env, args: ApplyCreditGatedArgs): Pr
   return inserted ? { applied: true, duplicate: false } : { applied: false, duplicate: false };
 }
 
-/**
- * 这次失败是不是「这个 ref 已经用过了」。认 D1 包出来的 UNIQUE 约束报错。
- * 认得宽一点（不要求 `credits.ref` 全名）：批里唯一带唯一索引的就是账本行那一条，
- * 认错的余地很小，而认不出会把一次重试变成 500。
- */
+/** Identify the credit ref constraint across D1's wrapped SQLite errors. */
 function isUniqueViolation(error: unknown): boolean {
   const message = error instanceof Error ? `${error.message} ${(error.cause as Error | undefined)?.message ?? ''}` : String(error);
-  return /UNIQUE constraint failed/i.test(message);
+  return /UNIQUE constraint failed:\s*credits\.ref\b/i.test(message);
 }
 
 /** 兼容旧名。 */

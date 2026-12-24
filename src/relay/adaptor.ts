@@ -76,7 +76,7 @@ export const UPSTREAM_OUTPUT = Symbol('upstream_output');
  * 'decisions' 是 OpenRouter 的 Decisions API（见 relay/decisions.ts）：请求体和
  * 响应都不是 chat 形状，只有选路/计费/重试和其它模式共用。
  */
-export type RelayMode = 'chat' | 'embeddings' | 'completions' | 'passthrough' | 'decisions';
+export type RelayMode = 'chat' | 'embeddings' | 'completions' | 'passthrough' | 'decisions' | 'images';
 
 export interface AdaptorContext {
   channel: ChannelRow;

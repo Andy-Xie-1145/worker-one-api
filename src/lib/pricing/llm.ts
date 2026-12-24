@@ -34,8 +34,25 @@ export interface Price {
   cache_write_1h?: RateSpec;
 }
 
-/** v2 起 PriceSpec 就是 Price：旧版整笔 `{expr}` 总价写法已移除。 */
-export type PriceSpec = Price;
+export interface FixedPrice {
+  /** 每个成功请求，或每张实际交付的图片。 */
+  mode: 'request' | 'image';
+  usd: number;
+}
+
+/** Token 价沿用无标记的 {in, out, …}；固定价用 mode 区分。 */
+export type PriceSpec = Price | FixedPrice;
+
+/** 固定单价换算；按张价须能安全预扣最多 10 张。显式 0 表示免费。 */
+export function fixedUnitQuota(spec: FixedPrice): number | null {
+  if (!spec || typeof spec !== 'object' || Array.isArray(spec)) return null;
+  if (Object.keys(spec).length !== 2 || !Object.hasOwn(spec, 'mode') || !Object.hasOwn(spec, 'usd')) return null;
+  if (spec.mode !== 'request' && spec.mode !== 'image') return null;
+  const { usd } = spec;
+  if (!Number.isFinite(usd) || usd < 0) return null;
+  const quota = usd === 0 ? 0 : Math.max(1, Math.round(usd * QUOTA_PER_USD));
+  return Number.isSafeInteger(quota * (spec.mode === 'image' ? 10 : 1)) ? quota : null;
+}
 
 export const DEFAULT_PRICE: Price = { in: 1, out: 3 };
 
@@ -43,7 +60,7 @@ export const DEFAULT_PRICE: Price = { in: 1, out: 3 };
  * 价格体系版本号：价格表/字段语义发生**影响计费结果**的变更时递增。
  * 它进消费日志的 billing_meta，审计时用它对齐「这笔账是按哪版价格记的」。
  */
-export const LLM_PRICING_VERSION = 'v2.2-aliases-2026-10-31';
+export const LLM_PRICING_VERSION = 'v2.3-fixed-unit-2026-12-20';
 
 /** Longest-prefix match, so dated snapshots (gpt-4o-2024-11-20) inherit the base price. */
 export const PRICE_TABLE: Record<string, Price> = {
@@ -492,8 +509,10 @@ export interface Billable {
   cache_write_5m_tokens?: number;
   /** 1 小时 TTL 缓存写入 token（Anthropic cache_creation.ephemeral_1h_input_tokens）。 */
   cache_write_1h_tokens?: number;
-  /** 请求级数量（图像张数等），供费率表达式里的 `n` 使用，默认 1。 */
+  /** 请求级数量（如请求的图像张数），只供费率表达式里的 `n` 使用，默认 1。 */
   n?: number;
+  /** 实际交付的图片张数。按张计费不从 `n` 或 token 用量推断。 */
+  image_count?: number;
 }
 
 /** 一组解析完的**数字**费率（USD / 1M tokens），每个计费字段一个。 */
@@ -520,7 +539,7 @@ const RATE_FIELDS: Array<{ key: keyof Price & string; optional: boolean; label: 
 ];
 
 /**
- * 把一条 PriceSpec 解析成**数字费率集**。费率表达式在这里求值——调用方应当在
+ * 把 token 价解析成**数字费率集**；固定单价不适用费率解析。费率表达式在这里求值——调用方应当在
  * 「选中渠道后、发上游前」调用一次并把结果钉住，结算复用同一份，绝不重新求值
  * （两次求值之间时间函数/请求探针都可能变化，前后不一致会让找平出错）。
  *
@@ -533,6 +552,7 @@ export function resolveRates(
   probes?: ProbeContext,
   now?: Date,
 ): { ok: true; rates: RateSet; trace: ExprTrace } | { ok: false; error: string } {
+  if ('mode' in spec) return { ok: false, error: '固定单价不适用 token 费率' };
   const rates: Partial<RateSet> = {};
   const trace: ExprTrace = {};
   let base: number | null = null;
@@ -595,7 +615,8 @@ export interface QuotaDetail {
 }
 
 /**
- * 计费 = 用量 × 费率，**没有任何倍率**。
+ * 计费 = 用量 × 费率，**没有任何倍率**。按次价每次调用本函数计一笔；按张价
+ * 只使用 `image_count`。实际中继只给成功交付的请求结算固定价。
  *
  * `probes` 供给请求探针（param/header）；预扣与结算必须传同一份探针取值结果——
  * 实践上是在预扣前求一次费率并钉住（relay 的计费身份），结算直接复用。
@@ -610,6 +631,15 @@ export function calcQuotaDetailed(
   probes?: ProbeContext,
 ): QuotaDetail {
   const { spec, source } = resolvePrice(model, options, upstreamModel);
+  if ('mode' in spec) {
+    const unit = fixedUnitQuota(spec);
+    const count = spec.mode === 'request' ? 1 : (usage.image_count ?? 0);
+    if (unit === null || !Number.isSafeInteger(count) || count < 0 || !Number.isSafeInteger(unit * count)) {
+      console.error(`[pricing] 模型 ${model} 的固定单价或交付数量无效，本次按 0 记账`);
+      return { quota: 0, source };
+    }
+    return { quota: unit * count, source };
+  }
   const params: RateParams = { context: Math.max(0, usage.prompt_tokens), n: usage.n ?? 1 };
   const resolved = resolveRates(spec, params, probes, now);
   if (resolved.ok) {
@@ -622,7 +652,7 @@ export function calcQuotaDetailed(
 }
 
 /** 对兜底价再走一遍解析；DEFAULT_PRICE 是常量所以不会失败，防御性兜住万一。 */
-function fallbackQuota(spec: PriceSpec, usage: Billable, params: RateParams, now?: Date, probes?: ProbeContext): QuotaDetail {
+function fallbackQuota(spec: Price, usage: Billable, params: RateParams, now?: Date, probes?: ProbeContext): QuotaDetail {
   const resolved = resolveRates(spec, params, probes, now);
   if (resolved.ok) return { quota: quotaFromRates(resolved.rates, usage), source: 'default', trace: resolved.trace };
   // 理论不可达（DEFAULT_PRICE 是常量、保存时已校验）。真发生了就记 0 并大声报错，
@@ -657,16 +687,47 @@ const RATE_FIELDS_FOR_VALIDATE: Array<{ key: keyof Price & string; required: boo
   { key: 'cache_write_1h', required: false, label: 'cache_write_1h' },
 ];
 
+/** 按模型的整包覆盖；null 条目表示删除覆盖。 */
+export function validatePriceOverrides(input: unknown): { ok: true; overrides: Record<string, PriceSpec> } | { ok: false; error: string } {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    return { ok: false, error: '必须是 {"模型名": PriceSpec | null} 对象' };
+  }
+  const entries: Array<[string, PriceSpec]> = [];
+  for (const [model, spec] of Object.entries(input)) {
+    if (spec === null || spec === undefined) continue;
+    const result = validatePriceSpec(spec);
+    if (!result.ok) return { ok: false, error: `模型 ${model} 的价格配置有误：${result.error}` };
+    entries.push([model, result.spec]);
+  }
+  return { ok: true, overrides: Object.fromEntries(entries) };
+}
+
+export function validatePriceSpec(spec: unknown): { ok: true; spec: PriceSpec } | { ok: false; error: string } {
+  if (spec && typeof spec === 'object' && 'mode' in spec) {
+    const s = spec as Record<string, unknown>;
+    if (s.mode !== 'request' && s.mode !== 'image') return { ok: false, error: 'mode 必须是 request 或 image' };
+    if (Object.keys(s).some((key) => key !== 'mode' && key !== 'usd')) {
+      return { ok: false, error: '固定单价只支持 mode 和 usd' };
+    }
+    if (typeof s.usd !== 'number') return { ok: false, error: 'usd 必须是非负有限数字' };
+    const fixed: FixedPrice = { mode: s.mode, usd: s.usd };
+    if (fixedUnitQuota(fixed) === null) return { ok: false, error: 'usd 必须是非负有限数字，且换算额度不超出安全整数范围' };
+    return { ok: true, spec: fixed };
+  }
+  return validateTokenPrice(spec);
+}
+
 /**
- * 校验一条 PriceSpec（保存渠道覆盖 / 全局覆盖 / 内置兜底价时调用）。
+ * 校验 token 价（无 mode 标签），也用于只允许 token 价的兜底价。
  *
  * 每个字段独立校验：非负有限数字，或**费率表达式**（编译 + 冒烟：拿几组典型
  * 输入长度、探针全缺失、三个时刻实跑，结果必须是有限、非负的数字）。
  * 旧版整笔 `{expr:"..."}` 已移除，遇到时明确报错并给出 v2 写法提示。
  */
-export function validatePriceSpec(spec: unknown): { ok: true; spec: PriceSpec } | { ok: false; error: string } {
+export function validateTokenPrice(spec: unknown): { ok: true; spec: Price } | { ok: false; error: string } {
   if (!spec || typeof spec !== 'object' || Array.isArray(spec)) return { ok: false, error: '价格配置必须是对象' };
   const s = spec as Record<string, unknown>;
+  if ('mode' in s || 'usd' in s) return { ok: false, error: '只支持 token 价 {"in": .., "out": ..}' };
 
   if (s.expr !== undefined) {
     return {
@@ -714,7 +775,7 @@ export function validatePriceSpec(spec: unknown): { ok: true; spec: PriceSpec } 
     }
     return { ok: false, error: `${field.label} 必须是数字或费率表达式字符串` };
   }
-  return { ok: true, spec: out as unknown as PriceSpec };
+  return { ok: true, spec: out as unknown as Price };
 }
 
 /**

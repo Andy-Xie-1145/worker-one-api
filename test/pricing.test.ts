@@ -5,9 +5,13 @@
  * Run: npm run test:pricing
  */
 import assert from 'node:assert/strict';
+import { readdirSync, readFileSync } from 'node:fs';
+import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+import api from '../src/routes/api';
+import type { Env } from '../src/types';
 import {
   calcQuota, calcQuotaDetailed, resolvePrice, resolveBillableModel, findPrice, validatePriceSpec, DEFAULT_PRICE, stripAliasPrefix,
-  resolveRates, quotaFromRates,
+  resolveRates, quotaFromRates, fixedUnitQuota, type FixedPrice,
 } from '../src/lib/pricing/llm';
 import type { Options } from '../src/lib/options';
 import type { PriceSpec } from '../src/lib/pricing/llm';
@@ -205,6 +209,20 @@ test('费率表达式支持时间函数（谷时半价）', () => {
   assert.equal(calcQuota('m', m(1_000_000, 1_000_000), global, undefined, new Date('2026-07-01T04:00:00Z')), 3_000_000);
 });
 
+test('固定价忽略 token 与请求数量；按张只对明确交付数量计费', () => {
+  const options = opts({ perCall: { mode: 'request', usd: 0.015 }, perImage: { mode: 'image', usd: 0.04 } });
+  const usage = { ...m(300_000, 700_000), n: 4 };
+  const channel = { perCall: { mode: 'request', usd: 0 } } as const;
+  const identity = resolveBillableModel('alias', 'perCall', options, channel);
+  assert.deepEqual(identity, { billingModel: 'perCall', via: 'upstream', source: 'channel', spec: channel.perCall });
+  assert.equal(resolveRates(channel.perCall, { context: 300_000, n: 4 }).ok, false);
+  assert.deepEqual(calcQuotaDetailed('perCall', usage, options), { quota: 7_500, source: 'global' });
+  assert.equal(calcQuota('perImage', usage, options), 0);
+  assert.equal(calcQuota('perImage', { ...usage, image_count: 0 }, options), 0);
+  assert.equal(calcQuota('perImage', { ...usage, image_count: 2 }, options), 40_000);
+  assert.equal(calcQuota('perImage', { ...usage, image_count: 2.5 }, options), 0);
+});
+
 test('结果按 ceil 换算 quota', () => {
   // 1.5M fresh × $2/1M = $3 → 1_500_000
   assert.equal(calcQuota('m', m(1_500_000, 0), opts({ 'm': { in: 2, out: 0 } })), 1_500_000);
@@ -239,6 +257,24 @@ test('缓存写入分量与 fresh 的扣减关系（Anthropic 口径）', () => 
 });
 
 // ---------------------------------------------------------------- 校验
+
+test('固定单价：兼容生图取整、允许显式零、校验最大扣除与配置形状', () => {
+  assert.equal(fixedUnitQuota({ mode: 'request', usd: 0 }), 0);
+  assert.equal(fixedUnitQuota({ mode: 'image', usd: 0.0000001 }), 1);
+  assert.equal(fixedUnitQuota({ mode: 'request', usd: 0.000005 }), 3);
+  assert.equal(fixedUnitQuota({ mode: 'request', usd: 2_000_000_000 }), 1_000_000_000_000_000);
+  assert.equal(fixedUnitQuota({ mode: 'image', usd: 2_000_000_000 }), null);
+  assert.equal(fixedUnitQuota({ mode: 'request', usd: 20_000_000_000 }), null);
+  const invalid = [
+    null, { mode: 'request' }, { mode: 'image', usd: -1 }, { mode: 'request', usd: Infinity },
+    { mode: 'request', usd: '0' }, { mode: 'token', usd: 0 },
+    { mode: 'image', usd: 0.04, size: '1024x1024' }, { mode: 'request', usd: 0, in: 1, out: 2 },
+  ];
+  for (const spec of invalid) {
+    assert.equal(fixedUnitQuota(spec as FixedPrice), null);
+    assert.equal(validatePriceSpec(spec).ok, false);
+  }
+});
 
 test('validatePriceSpec：常量与按字段表达式的合法/非法形状', () => {
   assert.ok(validatePriceSpec({ in: 1, out: 2 }).ok);
@@ -275,6 +311,117 @@ test('findPrice 仍用于「未定价」检测：内置+全局，不含 Key、�
   assert.ok(findPrice('gpt-4o'));
   assert.equal(findPrice('totally-unknown'), null);
   assert.ok(findPrice('totally-unknown', opts({ 'totally-unknown': { in: 1, out: 1 } })));
+});
+
+// ---------------------------------------------------------------- 管理端价格保存
+
+function pricingFixture() {
+  const db = new DatabaseSync(':memory:');
+  for (const name of readdirSync('migrations').filter((f) => f.endsWith('.sql')).sort()) {
+    db.exec(readFileSync(`migrations/${name}`, 'utf8'));
+  }
+  const result = (rows: unknown[]) => ({ results: rows, success: true, meta: {} });
+  const stmt = (sql: string, binds: SQLInputValue[] = []) => {
+    const exec = () => db.prepare(sql).all(...binds);
+    return {
+      bind: (...args: SQLInputValue[]) => stmt(sql, args), exec,
+      first: async () => exec()[0] ?? null,
+      all: async () => result(exec()), run: async () => result(exec()),
+    };
+  };
+  const cache = new Map<string, string>();
+  const env = {
+    ADMIN_KEY: 'test-admin',
+    DB: {
+      prepare: stmt,
+      batch: async (statements: ReturnType<typeof stmt>[]) => {
+        db.exec('BEGIN');
+        try {
+          const out = statements.map((s) => result(s.exec()));
+          db.exec('COMMIT');
+          return out;
+        } catch (error) { db.exec('ROLLBACK'); throw error; }
+      },
+    },
+    CACHE: {
+      get: async (k: string, type?: string) => !cache.has(k) ? null : type === 'json' ? JSON.parse(cache.get(k)!) : cache.get(k),
+      put: async (k: string, value: string) => { cache.set(k, value); },
+      delete: async (k: string) => { cache.delete(k); },
+    },
+  } as unknown as Env;
+  async function call(path: string, method = 'GET', body?: unknown) {
+    return api.request(path, {
+      method, headers: { Authorization: 'Bearer test-admin', 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }, env);
+  }
+  return { db, call };
+}
+
+test('价格保存：全局与渠道的 token、按次、按张价保存后按原规格读取', async () => {
+  const { db, call } = pricingFixture();
+  try {
+    const prices = { chat: { in: 2, out: 'context > 272k ? 5 : 3' }, usageFree: { mode: 'request', usd: 0 }, artwork: { mode: 'image', usd: 0.04 } };
+    const global = await call('/pricing/overrides', 'PUT', { overrides: prices });
+    assert.equal(global.status, 200, await global.clone().text());
+    assert.deepEqual((await global.json()).data.overrides, prices);
+    const bad = await call('/pricing/overrides', 'PUT', { overrides: { artwork: { mode: 'image', usd: 2_000_000_000 } } });
+    assert.equal(bad.status, 400, await bad.clone().text());
+    assert.equal((await call('/pricing/overrides', 'PUT', { default_price: { in: 1, out: 2 } })).status, 200);
+    assert.deepEqual((await (await call('/pricing')).json()).data.global_overrides, prices);
+
+    const channel = await call('/channels', 'POST', { name: 'mixed pricing', models: 'chat,usageFree,artwork', price_config: prices });
+    assert.equal(channel.status, 200, await channel.clone().text());
+    const { id, price_config } = (await channel.json()).data;
+    assert.deepEqual(price_config, prices);
+    const invalidChannel = await call(`/channels/${id}`, 'PUT', { price_config: { artwork: { mode: 'image', usd: 0.04, size: '1024x1024' } } });
+    assert.equal(invalidChannel.status, 400, await invalidChannel.clone().text());
+    assert.deepEqual((await (await call('/channels')).json()).data[0].price_config, prices);
+    const cleared = await call(`/channels/${id}`, 'PUT', { price_config: null });
+    assert.equal(cleared.status, 200, await cleared.clone().text());
+    assert.equal((await cleared.json()).data.price_config, null);
+  } finally { db.close(); }
+});
+
+test('价格保存：未知模型的兜底价只能是 token 常量或 null', async () => {
+  const { db, call } = pricingFixture();
+  try {
+    for (const defaultPrice of [{ mode: 'request', usd: 0.01 }, { mode: 'image', usd: 0 }, { in: 'context + 1', out: 2 }]) {
+      const dedicated = await call('/pricing/overrides', 'PUT', { default_price: defaultPrice });
+      assert.equal(dedicated.status, 400, await dedicated.clone().text());
+      const generic = await call('/options', 'PUT', { DefaultPrice: defaultPrice });
+      assert.equal(generic.status, 400, await generic.clone().text());
+    }
+    const tokenDefault = await call('/pricing/overrides', 'PUT', { default_price: { in: 0, out: 2 } });
+    assert.equal(tokenDefault.status, 200, await tokenDefault.clone().text());
+    assert.deepEqual((await (await call('/pricing')).json()).data.default_price, { in: 0, out: 2 });
+    const clear = await call('/pricing/overrides', 'PUT', { default_price: null });
+    assert.equal(clear.status, 200, await clear.clone().text());
+    assert.equal((await clear.json()).data.default_price, null);
+  } finally { db.close(); }
+});
+
+test('价格保存：CLI 支持固定美元单价，拒绝空白美元与混合 token 字段', async () => {
+  const { db, call } = pricingFixture();
+  try {
+    const cli = async (command: string) => (await (await call('/cli', 'POST', { command })).json()).data;
+    for (const [model, mode, value, unit] of [['chat', 'request', '0', '次'], ['artwork', 'image', '0.04', '张']]) {
+      const saved = await cli(`price set ${model} mode=${mode} usd=${value}`);
+      assert.ok(saved.ok, saved.output);
+      const shown = await cli(`price get ${model}`);
+      assert.ok(shown.ok, shown.output);
+      assert.ok(shown.output.includes(`$${value}/${unit}`), shown.output);
+      const listed = await cli(`price list ${model}`);
+      assert.ok(listed.output.includes(`$${value}/${unit}`), listed.output);
+    }
+    for (const invalid of ['mode=request usd=', 'mode=image usd=0.04 in=0 out=0', 'mode=unexpected usd=0.04']) {
+      const saved = await cli(`price set artwork ${invalid}`);
+      assert.equal(saved.ok, false, saved.output);
+    }
+    assert.deepEqual((await (await call('/pricing')).json()).data.global_overrides, {
+      chat: { mode: 'request', usd: 0 }, artwork: { mode: 'image', usd: 0.04 },
+    });
+  } finally { db.close(); }
 });
 
 // ---------------------------------------------------------------- runner

@@ -1,5 +1,5 @@
 import type { Env } from '../types';
-import type { Price, PriceSpec } from './pricing/llm';
+import { validatePriceOverrides, validateTokenPrice, type Price, type PriceSpec } from './pricing/llm';
 
 const KV_KEY = 'options:all';
 const KV_TTL = 60;
@@ -23,7 +23,7 @@ export interface Options {
    */
   HealthEventsEnabled: boolean;
   /**
-   * 全局模型价格覆盖：`模型名 → PriceSpec`（常量或费率表达式），美元 / 百万 tokens。
+   * 全局模型价格覆盖：`模型名 → PriceSpec`（token 费率、按次 USD 或按张 USD）。
    * 查价优先级：**渠道覆盖（channels.price_config）> 全局覆盖 > 内置价格表 > 默认价**。
    * 编辑入口：后台「价格」页（PUT /api/pricing/overrides，带校验）。
    */
@@ -112,6 +112,32 @@ export async function getOptions(env: Env): Promise<Options> {
     // 写失败不影响本次请求（下一条请求重读 D1）。
   }
   return merged;
+}
+
+export function validateDefaultPrice(value: unknown): { ok: true; spec: Price | null } | { ok: false; error: string } {
+  if (value === null) return { ok: true, spec: null };
+  const result = validateTokenPrice(value);
+  if (!result.ok) return result;
+  if (Object.values(result.spec).some((rate) => typeof rate !== 'number')) {
+    return { ok: false, error: '兜底价只支持 token 常量（费率表达式只用于模型级价格配置）' };
+  }
+  return result;
+}
+
+/** 通用配置入口也按同样规则校验定价，不绕过专用价格表单。 */
+export function validatePricingOptions(patch: Record<string, unknown>): { ok: true; patch: Record<string, unknown> } | { ok: false; error: string } {
+  const normalized = { ...patch };
+  if ('DefaultPrice' in patch) {
+    const result = validateDefaultPrice(patch.DefaultPrice);
+    if (!result.ok) return { ok: false, error: `DefaultPrice 有误：${result.error}` };
+    normalized.DefaultPrice = result.spec;
+  }
+  if ('ModelPriceOverride' in patch) {
+    const result = validatePriceOverrides(patch.ModelPriceOverride);
+    if (!result.ok) return { ok: false, error: `ModelPriceOverride 有误：${result.error}` };
+    normalized.ModelPriceOverride = result.overrides;
+  }
+  return { ok: true, patch: normalized };
 }
 
 export async function setOptions(env: Env, patch: Record<string, unknown>): Promise<void> {

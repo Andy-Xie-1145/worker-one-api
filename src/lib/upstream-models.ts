@@ -9,6 +9,7 @@
  * 由调用方转成 4xx/5xx——上游错误里可能回显 key，绝不能整段透传。
  */
 import { joinURL } from '../relay/adaptor';
+import { IMAGE_CHANNEL_TYPE } from '../relay/images';
 
 const LIST_TIMEOUT_MS = 15_000;
 const MAX_MODELS = 5_000;
@@ -73,6 +74,7 @@ async function listByType(input: UpstreamListingInput): Promise<string[]> {
   switch (input.type) {
     case 'openai':
     case 'openai-responses':
+    case IMAGE_CHANNEL_TYPE:
     case 'decisions':
     case 'systemone': {
       // OpenAI 形状：GET /v1/models（Bearer）。decisions 类型上游若也有 /v1/models

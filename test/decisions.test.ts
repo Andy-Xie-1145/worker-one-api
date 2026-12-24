@@ -85,7 +85,7 @@ function makeDB(w: World) {
       const guarded = /quota \+ \?1 >= 0/.test(one);
       if (guarded && w.user.quota + delta < 0) return null;
       w.user.quota += delta;
-      return { quota: w.user.quota };
+      return { results: [{ quota: w.user.quota }] };
     }
     if (/^INSERT INTO credits/.test(one)) {
       const ref = binds[3];

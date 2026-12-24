@@ -5,6 +5,12 @@ import type { Env, Vars } from './types';
 import relay, { anthropicRoute, geminiRoute } from './routes/relay';
 import api from './routes/api';
 import { runWatchdog, runSweeper, SWEEP_CRON } from './lib/watchdog';
+import { captureEnabled, captureBegin, captureClientResponse, captureStore } from './lib/capture';
+import { runModelProbeTick } from './lib/model-probe-scheduler';
+import { sampleModelFingerprint } from './lib/model-probe-sample';
+
+/* 临时抓包覆盖的入口：模型中继的三套协议、后台的渠道测试与拉取模型。 */
+const CAPTURE_PATH = /^\/(?:v1\/|v1beta\/|v1alpha\/|gemini\/|api\/anthropic\/|api\/channels\/(?:\d+\/test|fetch-models)$)/;
 
 const app = new Hono<{ Bindings: Env; Variables: Vars }>();
 
@@ -79,7 +85,30 @@ app.onError((err, c) => {
  * 对象形式——`scheduled` 挂不到 Hono 上，它不是 HTTP 请求。
  */
 export default {
-  fetch: app.fetch,
+  /**
+   * 临时抓包（见 lib/capture.ts）：命中的入口在未暂停时登记一份抓包，客户端侧请求
+   * 旁路读取、响应 tee 旁路记录，交给 app / 客户端的字节不变；任何异常都退回原路径。
+   */
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    let bundle: ReturnType<typeof captureBegin> | null = null;
+    try {
+      if (request.method !== 'OPTIONS' && CAPTURE_PATH.test(new URL(request.url).pathname) && (await captureEnabled(env))) {
+        bundle = captureBegin(request);
+      }
+    } catch {
+      bundle = null;
+    }
+    if (!bundle) return app.fetch(request, env, ctx);
+    ctx.waitUntil(captureStore(env, bundle, false));
+    const res = await app.fetch(request, env, ctx);
+    try {
+      const tapped = captureClientResponse(bundle, res);
+      ctx.waitUntil(captureStore(env, bundle, true));
+      return tapped;
+    } catch {
+      return res;
+    }
+  },
 
   /**
    * 两个定时任务，见 wrangler.jsonc 的 triggers.crons，按 cron 表达式分派。
@@ -93,6 +122,9 @@ export default {
   scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext) {
     const job = controller.cron === SWEEP_CRON ? runSweeper(env) : runWatchdog(env);
     const label = controller.cron === SWEEP_CRON ? 'sweeper' : 'watchdog';
+    if (controller.cron === SWEEP_CRON) {
+      ctx.waitUntil(runModelProbeTick(env, sampleModelFingerprint).catch(() => console.error('[model-probe] scheduled tick failed')));
+    }
     ctx.waitUntil(
       job.catch((error) => {
         // 抛出去只会变成一条看不见的 cron 失败记录，这里至少留个日志

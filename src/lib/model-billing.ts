@@ -1,21 +1,21 @@
 /*
  * 后台「模型计费」页的数据源：每个模型怎么收费、近 7 天用了多少、缓存省了多少、有没有漏配价。
  *
- * **这里不定任何价格。** 价格一律从 lib/pricing 的统一入口查出来，这个文件只做三件事：
- *   1. 把启用渠道的 models 按 model_mapping 展开成 (模型, 渠道, 上游名)，逐个问 pricing 要计费身份；
+ * **这里不定任何价格。** 统一走渠道计费入口，这个文件只做三件事：
+ *   1. 把启用渠道的 models 按 model_mapping 展开成 (模型, 渠道, 上游名)，查计费身份；
  *   2. 把 logs 近 7 天按 (model_name, channel_id) 聚合成一条 SQL（不做 N+1）；
  *   3. 同名模型跨渠道聚合成一行，渠道明细放进 channels。
  *
- * 定价一律走 resolveBillableModel()（fail-closed）：映射后的上游名查不到价且没有兜底价
- * 就是「未配置」——和 relay 实际收费（严格计费 → 503 拒绝）同一套规则。
+ * 定价一律走 resolveChannelBilling()：映射后的上游名查不到适用于该渠道的价格，
+ * 就是「未配置」——和 relay 查价使用同一套规则。
  * logs.billing_meta（0016）存在就用它算缓存命中 / 价格版本；列不存在或旧行为空时，
  * 缓存一律是「未知」（null），绝不当成 0。
  */
 import {
-  LLM_PRICING_VERSION, QUOTA_PER_USD, resolveBillableModel, strictBillingEnabled, stripAliasPrefix,
-  type BillingIdentity, type Price, type RateSpec,
+  LLM_PRICING_VERSION, QUOTA_PER_USD, strictBillingEnabled, stripAliasPrefix,
+  type BillingIdentity, type Price, type PriceSpec,
 } from './pricing/llm';
-import { csv, mapModel, parseChannelPriceConfig } from './channel';
+import { csv, mapModel, resolveChannelBilling } from './channel';
 import type { Options } from './options';
 import type { ChannelRow } from '../types';
 
@@ -26,12 +26,12 @@ export const MODEL_BILLING_WINDOW_DAYS = 7;
  */
 export type PriceSourceLabel = 'table' | 'alias' | 'mapping' | 'override' | 'channel' | 'default';
 
-/** 列表价视图：字段原样透传（数字或费率表达式），expr_fields 标出哪些是表达式。 */
-export type PriceView = Price & { expr_fields: string[] };
+/** Token 费率字段原样透传，expr_fields 标出表达式；固定价保留 mode / usd。 */
+export type PriceView = PriceSpec & { expr_fields: string[] };
 
 export interface ResolvedView {
   configured: boolean;
-  price: Price | null;
+  price: PriceSpec | null;
   /** 实际按价格表 / 覆盖里哪一行定价。 */
   billingModel: string | null;
   source: PriceSourceLabel | null;
@@ -39,8 +39,10 @@ export interface ResolvedView {
   via: 'requested' | 'upstream' | null;
 }
 
-/** 请求名 + 上游名 + 渠道价格覆盖 → 价格视图。默认实现见 resolvePriceView，测试可以替换。 */
-export type PriceResolver = (requested: string, upstream: string, options: Options, channelPrices?: Record<string, Price>) => ResolvedView;
+type BillingChannel = Pick<ChannelRow, 'id' | 'type'> & Partial<Pick<ChannelRow, 'config' | 'price_config'>>;
+
+/** 请求名 + 上游名 + 渠道 → 价格视图。 */
+export type PriceResolver = (requested: string, upstream: string, options: Options, channel?: BillingChannel) => ResolvedView;
 
 const UNCONFIGURED: ResolvedView = { configured: false, price: null, billingModel: null, source: null, via: null };
 
@@ -53,22 +55,24 @@ function labelOf(identity: BillingIdentity, requested: string): PriceSourceLabel
   return identity.via === 'requested' && stripAliasPrefix(requested) !== requested ? 'alias' : 'table';
 }
 
-const EXPR_FIELDS: Array<{ key: keyof Price; label: string }> = [
-  { key: 'in', label: 'in' },
-  { key: 'out', label: 'out' },
-  { key: 'cached_in', label: 'cached_in' },
-  { key: 'cache_write_5m', label: 'cache_write_5m' },
-  { key: 'cache_write_1h', label: 'cache_write_1h' },
-];
+const EXPR_FIELDS: Array<keyof Price> = ['in', 'out', 'cached_in', 'cache_write_5m', 'cache_write_1h'];
 
 /** 哪些字段是费率表达式（SPA 显示成表达式徽标而不是数字）。 */
 function exprFieldsOf(price: Price): string[] {
-  const rec = price as unknown as Record<string, unknown>;
-  return EXPR_FIELDS.filter((f) => typeof rec[f.key as string] === 'string').map((f) => f.label);
+  return EXPR_FIELDS.filter((f) => typeof price[f] === 'string');
 }
 
-export function resolvePriceView(requested: string, upstream: string, options: Options, channelPrices?: Record<string, Price>): ResolvedView {
-  const identity = resolveBillableModel(requested, upstream, options, channelPrices);
+function resolveBilling(channel: BillingChannel | undefined, requested: string, upstream: string, options?: Options): BillingIdentity | null {
+  return resolveChannelBilling({
+    id: channel?.id ?? 0,
+    type: channel?.type ?? '',
+    config: channel?.config ?? '',
+    price_config: channel?.price_config ?? '',
+  }, requested, upstream, options);
+}
+
+export function resolvePriceView(requested: string, upstream: string, options: Options, channel?: BillingChannel): ResolvedView {
+  const identity = resolveBilling(channel, requested, upstream, options);
   if (!identity) return UNCONFIGURED;
   return {
     configured: true,
@@ -79,24 +83,25 @@ export function resolvePriceView(requested: string, upstream: string, options: O
   };
 }
 
-function priceOut(p: Price | null): PriceView | null {
+function priceOut(p: PriceSpec | null): PriceView | null {
   if (!p) return null;
+  if ('mode' in p) return { mode: p.mode, usd: p.usd, expr_fields: [] };
   return { ...p, expr_fields: exprFieldsOf(p) };
 }
 
-const rateOf = (p: Price | null, key: keyof Price): RateSpec | undefined =>
-  p ? (p as unknown as Record<string, unknown>)[key as string] as RateSpec : undefined;
-
-const samePrice = (a: Price | null, b: Price | null) => JSON.stringify(a) === JSON.stringify(b);
+const samePrice = (a: PriceSpec | null, b: PriceSpec | null) => JSON.stringify(a) === JSON.stringify(b);
 
 /** 每个模型行上的「特殊规则」一句话列表。 */
-export function priceRules(price: Price | null): string[] {
+export function priceRules(price: PriceSpec | null): string[] {
   if (!price) return [];
   const rules: string[] = [];
-  const inR = rateOf(price, 'in');
-  const outR = rateOf(price, 'out');
-  if (inR === 0 && outR === 0) rules.push('免费');
-  else if (outR === 0) rules.push('输出不计费');
+  if ('mode' in price) {
+    rules.push(price.mode === 'image' ? '按张计费' : '按请求计费');
+    if (price.usd === 0) rules.push('免费');
+    return rules;
+  }
+  if (price.in === 0 && price.out === 0) rules.push('免费');
+  else if (price.out === 0) rules.push('输出不计费');
   for (const f of exprFieldsOf(price)) rules.push(`${f}：费率表达式`);
   if (price.cached_in === undefined) rules.push('缓存命中按输入价计（未单独配置）');
   if (price.cache_write_5m === undefined && price.cache_write_1h === undefined) {
@@ -181,7 +186,7 @@ export interface ModelBillingReport {
   window_days: number;
   since: number;
   generated_at: number;
-  /** 严格计费（未设兜底价）= 未定价模型的请求会被拒绝。 */
+  /** 是否未设全局兜底价；不适用的模式即使设置了兜底价也不可用。 */
   strict_billing: boolean;
   fallback_price: Price | null;
   current_pricing_version: string | null;
@@ -192,7 +197,7 @@ export interface ModelBillingReport {
 }
 
 export interface ModelBillingInput {
-  channels: Array<Pick<ChannelRow, 'id' | 'name' | 'type' | 'status' | 'models' | 'model_mapping' | 'priority' | 'price_config'>>;
+  channels: Array<BillingChannel & Pick<ChannelRow, 'name' | 'status' | 'models' | 'model_mapping' | 'priority'>>;
   usage: UsageRow[];
   options: Options;
   now: number;
@@ -269,11 +274,11 @@ export function buildModelBilling(input: ModelBillingInput): ModelBillingReport 
   for (const [model, chans] of byModel) {
     const total = { ...emptyUsage(), model_name: model };
     const entries: ChannelEntry[] = [];
-    const rawPrice = new Map<ChannelEntry, Price | null>();
+    const rawPrice = new Map<ChannelEntry, PriceSpec | null>();
     for (const [channelId, { declared }] of chans) {
       const ch = channelById.get(channelId);
-      const upstream = ch ? mapModel(ch as ChannelRow, model) : model;
-      const view = resolve(model, upstream, input.options, ch ? parseChannelPriceConfig(ch) : undefined);
+      const upstream = ch ? mapModel(ch, model) : model;
+      const view = resolve(model, upstream, input.options, ch);
       const u = usageBy.get(key(model, channelId)) ?? { ...emptyUsage(), model_name: model, channel_id: channelId };
       addUsage(total, u);
       const entry: ChannelEntry = {
@@ -387,8 +392,8 @@ export function usageSQL(withMeta: boolean): string {
      GROUP BY ${ACTUAL_MODEL}, channel_id`;
 }
 
-/** 渠道只取计费页要的列，key / base_url / config 一个字节都不读。 */
-export const CHANNELS_SQL = 'SELECT id, name, type, status, models, model_mapping, priority, price_config FROM channels';
+/** config 用于查旧版生图价，不进报表；key / base_url 不读取。 */
+export const CHANNELS_SQL = 'SELECT id, name, type, status, models, model_mapping, priority, price_config, config FROM channels';
 
 export async function loadModelBilling(
   db: D1Database,
@@ -433,14 +438,16 @@ export function fallbackActive(options?: Options): boolean {
  * model_price_not_configured 拒绝（该渠道被跳过），部署前必须清零
  * （审计脚本与 CLI 的 `billing check`）。渠道自己的价格覆盖算「有价」。
  */
-export function findUnpricedChannelModels(channels: ChannelRow[], options?: Options): UnpricedRow[] {
+export function findUnpricedChannelModels(
+  channels: Array<BillingChannel & Pick<ChannelRow, 'name' | 'status' | 'models' | 'model_mapping'>>,
+  options?: Options,
+): UnpricedRow[] {
   const out: UnpricedRow[] = [];
   for (const channel of channels) {
     if (channel.status !== 1) continue;
-    const channelPrices = parseChannelPriceConfig(channel);
-    for (const requested of (channel.models ?? '').split(',').map((m) => m.trim()).filter(Boolean)) {
+    for (const requested of csv(channel.models)) {
       const upstream = mapModel(channel, requested);
-      if (!resolveBillableModel(requested, upstream, options, channelPrices)) {
+      if (!resolveBilling(channel, requested, upstream, options)) {
         out.push({ channelId: channel.id, channelName: channel.name, channelType: channel.type, requested, upstream });
       }
     }

@@ -26,7 +26,7 @@ export function assertReadOnlySql(sql: string): string {
 /** 脚本用到的全部 SQL。**不 SELECT channels.key / tokens.key / options 的其他行。** */
 export const AUDIT_SQL = {
   // key 绝不能进审计输出，所以查询列表面就不取它。
-  channels: 'SELECT id, name, type, status, models, model_mapping FROM channels ORDER BY id',
+  channels: 'SELECT id, name, type, status, models, model_mapping, config, price_config FROM channels ORDER BY id',
   options: "SELECT key, value FROM options WHERE key IN ('ModelPriceOverride', 'DefaultPrice')",
 };
 

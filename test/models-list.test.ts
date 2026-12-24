@@ -60,6 +60,12 @@ function makeDB(w: World) {
     if (/^SELECT key, value FROM options/.test(one)) return { results: [] };
     if (/^SELECT 1 AS hit FROM credits WHERE ref/.test(one)) return null;
     if (/^SELECT quota FROM users WHERE id/.test(one)) return { quota: w.user.quota };
+    if (/^SELECT a\.model, a\.channel_id, c\.tags FROM abilities a JOIN channels c/.test(one)) {
+      return { results: w.abilities.flatMap((a) => {
+        const ch = w.channels.find((c) => c.id === a.channel_id && c.status === 1);
+        return a.enabled === 1 && ch ? [{ model: a.model, channel_id: a.channel_id, tags: ch.tags }] : [];
+      }) };
+    }
     if (/^SELECT DISTINCT model FROM abilities/.test(one)) {
       const enabled = /enabled = 1/.test(one);
       const rows = enabled ? w.abilities.filter((a) => a.enabled === 1) : w.abilities;
@@ -109,14 +115,18 @@ function makeDB(w: World) {
 
 const ctx = { waitUntil: () => {}, passThroughOnException: () => {} } as never;
 
-async function call(w: World, path: string, init: { key?: string | null; method?: string; body?: unknown } = {}): Promise<Response> {
+async function call(w: World, path: string, init: { key?: string | null; geminiKey?: string; method?: string; body?: unknown } = {}): Promise<Response> {
   const env = { DB: makeDB(w), CACHE: new Map(), ASSETS: { fetch: async () => new Response('spa') } } as never;
   const key = init.key === undefined ? KEY : init.key;
   const method = init.method ?? 'GET';
   return worker.fetch(
     new Request(`https://oneapi.test${path}`, {
       method,
-      headers: { 'Content-Type': 'application/json', ...(key ? { Authorization: `Bearer ${key}` } : {}) },
+      headers: {
+        'Content-Type': 'application/json',
+        ...(key ? { Authorization: `Bearer ${key}` } : {}),
+        ...(init.geminiKey ? { 'x-goog-api-key': init.geminiKey } : {}),
+      },
       ...(method === 'POST' ? { body: JSON.stringify(init.body) } : {}),
     }),
     env,
@@ -196,6 +206,60 @@ test('列表外的模型在 chat/completions 被同一份白名单拒绝（403�
   } finally {
     globalThis.fetch = original;
   }
+});
+
+test('Gemini 原生发现：x-goog-api-key 鉴权，返回可生成内容的模型，遵守模型白名单', async () => {
+  const w = makeWorld();
+  w.tokens[0].models = 'gemini-4-hydrogen, disabled-model, ~typesafe/jev-latest';
+  w.abilities.push({ model: 'gemini-4-hydrogen', channel_id: 1, enabled: 1 });
+  const res = await call(w, '/gemini/v1beta/models?pageSize=1000', { key: null, geminiKey: KEY });
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), {
+    models: [{
+      name: 'models/gemini-4-hydrogen', baseModelId: 'gemini-4-hydrogen', displayName: 'gemini-4-hydrogen',
+      supportedGenerationMethods: ['generateContent', 'streamGenerateContent'],
+    }],
+  });
+});
+
+test('Gemini 原生目录只显示令牌的渠道 ACL 允许的模型', async () => {
+  const w = makeWorld();
+  w.abilities.push({ model: 'gemini-4-hydrogen', channel_id: 2, enabled: 1 });
+  w.channels.push({ id: 2, type: 'gemini', status: 1, tags: '["official"]' });
+  for (const acl of [
+    { mode: 'whitelist', channels: ['official'] },
+    { mode: 'blacklist', channels: [1] },
+  ]) {
+    w.tokens[0].channel_acl = JSON.stringify(acl);
+    const res = await call(w, '/gemini/v1beta/models', { key: null, geminiKey: KEY });
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { models: { name: string }[] };
+    assert.deepEqual(body.models.map((m) => m.name), ['models/gemini-4-hydrogen']);
+  }
+});
+
+test('Gemini 原生目录支持 pageSize 和 nextPageToken', async () => {
+  const w = makeWorld();
+  const base = '/gemini/v1beta/models?pageSize=1';
+  const first = await call(w, base);
+  assert.equal(first.status, 200);
+  const page = (await first.json()) as { models: { name: string }[]; nextPageToken?: string };
+  assert.deepEqual(page.models.map((m) => m.name), ['models/deepseek-flash']);
+  assert.ok(page.nextPageToken);
+  const second = await call(w, `${base}&pageToken=${encodeURIComponent(page.nextPageToken)}`);
+  assert.equal(second.status, 200);
+  const end = (await second.json()) as typeof page;
+  assert.deepEqual(end.models.map((m) => m.name), ['models/glm-5.2']);
+  assert.equal(end.nextPageToken, undefined);
+});
+
+test('Gemini 原生目录鉴权失败返回 Gemini 错误格式，兼容生成端点的 /v1 前缀', async () => {
+  const w = makeWorld();
+  const res = await call(w, '/v1/gemini/v1beta/models', { key: null });
+  assert.equal(res.status, 401);
+  assert.deepEqual(await res.json(), {
+    error: { code: 401, message: 'Missing API key', status: 'UNAUTHENTICATED' },
+  });
 });
 
 // ---------------------------------------------------------------- runner

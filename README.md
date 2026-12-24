@@ -120,8 +120,10 @@ others can be declared via built-in rules or `options.DecisionOnlyModels`.
 |---|---|---|
 | `POST /v1/chat/completions` | OpenAI Chat | `Authorization: Bearer sk-…` |
 | `POST /v1/responses` | OpenAI Responses | same |
+| `POST /v1/images/generations` | OpenAI Images (non-streaming) | same |
 | `POST /v1/messages`, `POST /api/anthropic/v1/messages` | Anthropic Messages | `x-api-key` (also accepts `Authorization`) |
 | `POST /gemini/v1beta/models/{model}:generateContent` (`:streamGenerateContent?alt=sse`) | Gemini | `x-goog-api-key` |
+| `GET /gemini/v1beta/models` (`pageSize` / `pageToken`) | Gemini model list | `x-goog-api-key` (also accepts `Authorization: Bearer sk-…`) |
 | `POST /v1/decisions`, `POST /v1/systemone` | Decision protocols | `Authorization: Bearer sk-…` |
 | `GET /v1/models` (`?capability=decisions`) | model list (decision models hidden by default) | same |
 | `GET /v1/pricing` / `GET /v1/usage` | this key's effective prices / usage | same |
@@ -133,7 +135,27 @@ Decision-channel outbound URL is `{base_url}/{endpoint}`; the version segment
 belongs to `base_url`, overridable via `config.decisions_path`. The two inbound
 decision dialects are auto-detected and cross-translated.
 
+### OpenAI image generation
+
+Send JSON with `model` and `prompt` to `POST /v1/images/generations`. `n` defaults to 1 (range 1–10). Options such as `size`, `quality`, and `response_format` are passed through for the upstream to validate. The gateway returns the upstream JSON with its base64 images or URLs.
+
+Select the dedicated **OpenAI Images（生图）** (`openai-images`) channel type. `GET /v1/models?capability=images` lists priced image models available to the token. The channel's **Test** action requires confirmation and sends one generation to that channel only. It shows a preview and elapsed time or redacted upstream error details. The upstream may charge for the test; gateway token quota is not used. The **Request example** action makes no request.
+
 ## Pricing
+
+Set model defaults on the admin **Pricing** page, or override them by upstream model in a channel. Each request uses one tariff, never a combination:
+
+| Mode | Price spec example | Settlement |
+|---|---|---|
+| Per token | `{"in":1.32,"out":3.96}` | USD per million tokens; existing cache rates and rate expressions still work |
+| Per request | `{"mode":"request","usd":0.02}` | Once per successful request, independent of token or image count; failures are refunded |
+| Per image | `{"mode":"image","usd":0.04}` | Images only; reserves for `n`, charges for valid images returned, regardless of size or quality |
+
+Images take a fixed channel override, legacy `config.image_generation_prices`, or a fixed global model price in that order. An explicit zero is free; without an applicable fixed tariff the model is not forwarded. The global fallback stays token-only. `/v1/pricing` reports base pricing for the standard relay, not the final channel override.
+
+The ledger settles in USD (500,000 quota per dollar). Use **1 USD = 6.7 CNY** by default when converting a yuan quote for entry. For example, ¥0.01 per image is `$0.00149253731343`, charged as 746 quota per image after rounding. The rate is not fetched automatically or applied retroactively.
+
+Token calculation:
 
 ```
 quota = ceil( (fresh×in + cacheRead×cached + cw5m×cw5 + cw1h×cw1 + out×out) / 1e6 × 500000 )
@@ -303,7 +325,8 @@ balance mutation is a single atomic SQL through the ledger.
   OpenAI/Responses/Gemini channels for strict JSON.
 - Gemini streaming requires `streamGenerateContent?alt=sse` (SDK default).
 - Decision endpoints are non-streaming (`stream:true` → 400).
-- No image generation; `/v1/embeddings` only for upstreams that expose it.
+- Image generation is non-streaming only; image edits and native Gemini/Imagen image output are not relayed.
+- `/v1/embeddings` only works with upstreams that expose it.
 
 ## Development
 
@@ -316,6 +339,6 @@ npm test                        # 32 suites: protocols, billing, expressions,
 
 ## License
 
-AGPL-3.0. Semantic inspiration from
+[AGPLNC-1.0](LICENSE) (`LicenseRef-PerryLink-AGPLNC-1.0`, see [NOTICE](NOTICE)). This version is source-available under the PerryLink AGPLNC-1.0 license (AGPL-3.0-derived strong network copyleft with No-Claude restrictions excluding Anthropic, PBC and its Affiliates). Earlier versions published under AGPL-3.0 remain under AGPL-3.0. Semantic inspiration from
 [songquanpeng/one-api](https://github.com/songquanpeng/one-api) (MIT); no code
 shared.

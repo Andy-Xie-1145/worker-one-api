@@ -20,6 +20,13 @@ export interface Env {
   WECOM_HEALTH_WEBHOOK_URL?: string;
   /** 同一 model 的路由缺口告警冷却（分钟），默认 30。 */
   WECOM_HEALTH_ALERT_COOLDOWN_MIN?: string;
+  /** Kill switch and private SDK scoring / Resend configuration for model probes. */
+  MODEL_PROBE_ENABLED?: string;
+  LMFPD_SCORER_URL?: string;
+  LMFPD_SCORER_TOKEN?: string;
+  RESEND_API_KEY?: string;
+  MODEL_PROBE_MAIL_FROM?: string;
+  MODEL_PROBE_MAIL_TO?: string;
   /**
    * 维护栅栏（迁移窗口用，见 index.ts 的 maintenanceGate 与 devlog 迁移计划 §3-B）。
    * 部署期环境变量：字符串 "on" 时 /v1/*、/api/*（除 /api/status）、/gemini/* 一律
@@ -93,10 +100,12 @@ export interface ChannelRow {
   /**
    * 这个渠道的**按模型价格覆盖**（JSON 文本，'' = 无覆盖）。
    *
-   * 形状：`{ "<请求名>": PriceSpec }`，PriceSpec 每字段是常量或费率表达式
-   * （见 lib/pricing/llm.ts）。**只按请求名命中**（渠道 models 里声明的那个名字，
-   * 候选序列同全局解析）；查价优先级：渠道覆盖 > 全局覆盖 > 内置表 > 默认价/严格。
-   * （Key 级价格已按决策删除：令牌混用渠道且会 fallback，在 Key 上定价没有意义。）
+   * 形状：`{ "<实际模型名>": PriceSpec }`。模型名用 `model_mapping` 后的实际名字，
+   * 没有映射时用请求名；候选序列沿用全局解析。PriceSpec 为 `{ in, out, ... }`
+   * （常量或费率表达式），或固定美元单价 `{ mode: 'request' | 'image', usd: number }`。
+   * Images 渠道只接受固定价：渠道覆盖 > config.image_generation_prices（旧按张价，精确匹配）> 全局价。
+   * 其他渠道不接受按张价：渠道覆盖 > 全局覆盖 > 内置表 > 默认价/严格。
+   * 不支持 Key 级价格（令牌可使用多个渠道并发生故障转移）。
    */
   price_config: string;
 }

@@ -21,6 +21,7 @@ import { reconcile, applyCredit } from '../lib/ledger';
 import { getHeartbeat, runWatchdog } from '../lib/watchdog';
 import { listInflight } from '../lib/inflight';
 import { listCooling, deriveState, overallState, percentiles, engineOf } from '../lib/health';
+import { clearChannelDenied403 } from '../lib/deny403';
 import { ADAPTORS, OPENAI_COMPATIBLE_PRESETS } from '../relay';
 import { PRICE_TABLE, DEFAULT_PRICE, ALIAS_PREFIXES, QUOTA_PER_USD, quotaToUSD, validatePriceOverrides, type Price, type PriceSpec } from '../lib/pricing';
 import { runCli } from '../lib/cli';
@@ -793,7 +794,8 @@ api.post('/channels/:id/test', requireAdmin, async (c) => {
       }
       const preview = imageTestPreview(json);
       if (!preview) return imageFailure(`上游未返回可预览的图片。\n\n${text}`);
-      return c.json(ok({ elapsed_ms: elapsed, model, kind: probe.kind, image: preview }, `生图测试成功，耗时 ${elapsed}ms`), 200, { 'Cache-Control': 'no-store' });
+      const cleared = await clearChannelDenied403(c.env, id);
+      return c.json(ok({ elapsed_ms: elapsed, model, kind: probe.kind, image: preview, ...(cleared ? { cleared_deny403: cleared } : {}) }, `生图测试成功，耗时 ${elapsed}ms${cleared ? `，已清除 ${cleared} 条 402/403 熔断` : ''}`), 200, { 'Cache-Control': 'no-store' });
     }
     const elapsed = Date.now() - started;
     const text = await resp.text();
@@ -801,7 +803,8 @@ api.post('/channels/:id/test', requireAdmin, async (c) => {
     if (!resp.ok) {
       return c.json(fail(`测试失败（${kindLabel} ${probe.url}，HTTP ${resp.status}，耗时 ${elapsed}ms）：${text.slice(0, 500)}`), 200);
     }
-    return c.json(ok({ elapsed_ms: elapsed, model, url: probe.url, kind: probe.kind }, `测试成功（${model}，${kindLabel}），耗时 ${elapsed}ms`));
+    const cleared = await clearChannelDenied403(c.env, id);
+    return c.json(ok({ elapsed_ms: elapsed, model, url: probe.url, kind: probe.kind, ...(cleared ? { cleared_deny403: cleared } : {}) }, `测试成功（${model}，${kindLabel}），耗时 ${elapsed}ms${cleared ? `，已清除 ${cleared} 条 402/403 熔断` : ''}`));
   } catch (e: any) {
     // 网络/构建失败没有可用的上游耗时，如实说，不要编一个数字。
     if (probe.kind === 'images') return imageFailure(`${imageTestException(e)}\n\n再次测试前请先确认上游是否已生成或计费。`);

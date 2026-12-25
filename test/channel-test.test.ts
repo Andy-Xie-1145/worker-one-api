@@ -46,7 +46,18 @@ const ADMIN = 'admin-key-123';
 const TOKEN_KEY = 'a'.repeat(48);
 
 function makeEnv(channelRow: any) {
-  const kv = new Map<string, string>();
+  const store = new Map<string, string>();
+  const kv = {
+    get: async (k: string) => store.get(k) ?? null,
+    put: async (k: string, v: string) => void store.set(k, v),
+    delete: async (k: string) => void store.delete(k),
+    list: async (opts?: { prefix?: string }) => ({
+      keys: [...store.keys()]
+        .filter((k) => !opts?.prefix || k.startsWith(opts.prefix))
+        .map((name) => ({ name })),
+      list_complete: true,
+    }),
+  };
   /** 捕获渠道测试回写的 UPDATE（test_time / response_time）——失败也要写。 */
   const updates: Array<{ test_time: number; response_time: number; id: number }> = [];
   const db = {
@@ -79,7 +90,7 @@ function makeEnv(channelRow: any) {
     },
     batch: async (stmts: any[]) => { for (const s of stmts) await s.run(); },
   };
-  return { DB: db, CACHE: kv, ASSETS: { fetch: async () => new Response('spa') }, ADMIN_KEY: ADMIN, _updates: updates } as never;
+  return { DB: db, CACHE: kv, ASSETS: { fetch: async () => new Response('spa') }, ADMIN_KEY: ADMIN, _updates: updates, _kv: store } as never;
 }
 
 async function call(env: never, id: number, init: { body?: unknown; query?: string; admin?: string | null }) {
@@ -433,6 +444,33 @@ test('生图重定向显示跳转目标但不跟随，也不回显签名参数',
     assert.match(result.message, /HTTP 307/);
     assert.match(result.message, /重定向（未跟随）：https:\/\/up\.test\/api\/v1\/images\/generations/);
     assert.doesNotMatch(result.message, /signed-secret/);
+  } finally { globalThis.fetch = original; }
+});
+
+test('渠道测试成功后立即清除该渠道全部 402/403 熔断，失败时不清除，也不影响其他渠道', async () => {
+  const env = makeEnv(CHANNEL) as any;
+  env._kv.set('deny403:6:gpt-a:SJC', JSON.stringify({ expiresAt: Date.now() + 60_000, lastStatus: 403, message: 'payment required' }));
+  env._kv.set('deny403:6:gpt-b:LAX', JSON.stringify({ expiresAt: Date.now() + 60_000, lastStatus: 403 }));
+  env._kv.set('deny403:60:gpt-a:SJC', JSON.stringify({ expiresAt: Date.now() + 60_000, lastStatus: 403 }));
+  env._kv.set('deny403:7:gpt-a:SJC', JSON.stringify({ expiresAt: Date.now() + 60_000, lastStatus: 403 }));
+  const original = globalThis.fetch;
+  let status = 402;
+  globalThis.fetch = async () =>
+    new Response(status === 200 ? JSON.stringify({ choices: [{ message: { content: 'ok' } }], usage: {} }) : '{"error":{"message":"no balance"}}', { status });
+  try {
+    const failed = await (await call(env, 6, { body: { model: 'gpt-a' } })).json() as any;
+    assert.equal(failed.success, false);
+    assert.equal(env._kv.has('deny403:6:gpt-a:SJC'), true, '测试失败时保留熔断');
+
+    status = 200;
+    const passed = await (await call(env, 6, { body: { model: 'gpt-a' } })).json() as any;
+    assert.equal(passed.success, true);
+    assert.equal(passed.data.cleared_deny403, 2);
+    assert.match(passed.message, /已清除 2 条 402\/403 熔断/);
+    assert.equal(env._kv.has('deny403:6:gpt-a:SJC'), false);
+    assert.equal(env._kv.has('deny403:6:gpt-b:LAX'), false);
+    assert.equal(env._kv.has('deny403:60:gpt-a:SJC'), true, '前缀必须带冒号，不得误伤 id=60');
+    assert.equal(env._kv.has('deny403:7:gpt-a:SJC'), true, '不得误伤其他渠道');
   } finally { globalThis.fetch = original; }
 });
 

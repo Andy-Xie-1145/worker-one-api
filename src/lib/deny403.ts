@@ -116,6 +116,32 @@ export async function clearDenied403(env: Env, channelId: number, model: string,
   }
 }
 
+/**
+ * 按渠道清除全部 402/403 软熔断记录（供后台渠道测试恢复后调用）。
+ *
+ * 熔断 key 带 `model + colo` 维度，手动测试只从管理员所在的单个机房发起；
+ * 用 KV list 按 `deny403:<channelId>:` 前缀清理，能立即解除该渠道在任意
+ * 机房 / 模型上的旧熔断（特别是 402 欠费充值后的情况）。失败同样 fail-open。
+ */
+export async function clearChannelDenied403(env: Env, channelId: number): Promise<number> {
+  let cleared = 0;
+  try {
+    const prefix = `${PREFIX}${channelId}:`;
+    let cursor: string | undefined;
+    do {
+      const page = await env.CACHE.list({ prefix, ...(cursor ? { cursor } : {}) });
+      for (const { name } of page.keys) {
+        await env.CACHE.delete(name);
+        cleared++;
+      }
+      cursor = page.list_complete ? undefined : page.cursor;
+    } while (cursor);
+  } catch {
+    // fail-open：清理失败不影响渠道测试结果，旧记录会在 TTL 到期后自然失效
+  }
+  return cleared;
+}
+
 export interface Deny403Entry {
   channelId: number;
   expiresAt: number;

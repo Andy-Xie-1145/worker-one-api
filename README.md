@@ -303,6 +303,25 @@ every plaintext read is logged.
   unpriced models); `npm run test:d1` (local vs remote migration parity).
 - Logs live in D1 — archive periodically under heavy use.
 
+### Model probe email alerts with Resend
+
+Probes check each channel/model pair against a reference fingerprint using dedicated requests, not user conversations. **Adding email credentials does not enable any probes.** The five-minute cron runs due checks only. Each enabled model defaults to a two-hour interval and makes three potentially billable upstream requests per round.
+
+After a suspected mismatch, the gateway schedules a second check about 15 minutes later. Two consecutive confirmed mismatches trigger one alert per incident. Timeouts and insufficient samples do not count. If the alert was sent successfully, the first subsequent pass triggers one recovery email. A routing block expiring is not a pass. Email alone does not change routing.
+
+1. **Prepare the gateway.** Follow the [probe setup guide](./docs/model-probes.md#自托管) to deploy the private scorer and apply D1 migrations `0022` and `0023`. Set `MODEL_PROBE_ENABLED` to `1` and keep the five-minute cron enabled.
+2. **Configure delivery.** [Verify a sending domain in Resend](https://resend.com/domains) and create a sending-only API key. From the repository root, run each command and enter the key, sender address on the verified domain, and default recipient at the respective prompts. For a named environment, append the same `--env <environment>` to each command.
+
+   ```sh
+   npx wrangler secret put RESEND_API_KEY
+   npx wrangler secret put MODEL_PROBE_MAIL_FROM
+   npx wrangler secret put MODEL_PROBE_MAIL_TO
+   ```
+
+   Keep actual values out of command arguments, source files and `wrangler.jsonc`. Use `npx wrangler secret list` to verify the names.
+3. **Opt in.** In Channels → 降智探针, select a model, enter its exact reference ID and direct threshold, enable the probe, select email and save. Leave the recipient blank to inherit the global address or enter one address for this channel/model pair. Without either address, no email is sent.
+4. **Verify.** Check the probe panel for configuration issues, the latest result and mail status. A manual retest calls the upstream; it is not a test email. A healthy first run sends nothing. If mail is marked sent but missing, check Resend delivery events and spam. Failed sends retry for up to about 23 hours from the first attempt.
+
 ## Architecture
 
 ```

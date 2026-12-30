@@ -1,6 +1,6 @@
 # one-api on Cloudflare Workers
 
-[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](./LICENSE)
+[![License: AGPLNC-1.0](https://img.shields.io/badge/license-AGPLNC--1.0-blue.svg)](./LICENSE)
 [![Runtime: Cloudflare Workers](https://img.shields.io/badge/runtime-Cloudflare%20Workers-f6821f)](https://workers.cloudflare.com/)
 [![Language: TypeScript](https://img.shields.io/badge/lang-TypeScript-3178c6)](https://www.typescriptlang.org/)
 [![Framework: Hono](https://img.shields.io/badge/framework-Hono-e36002)](https://hono.dev/)

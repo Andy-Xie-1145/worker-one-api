@@ -22,6 +22,9 @@ export interface Env {
   WECOM_HEALTH_ALERT_COOLDOWN_MIN?: string;
   /** Kill switch and private SDK scoring / Resend configuration for model probes. */
   MODEL_PROBE_ENABLED?: string;
+  LMFPD_SCORER?: Fetcher;
+  MODEL_PROBE_WEBHOOK_URL?: string;
+  MODEL_PROBE_WEBHOOK_SECRET?: string;
   LMFPD_SCORER_URL?: string;
   LMFPD_SCORER_TOKEN?: string;
   RESEND_API_KEY?: string;

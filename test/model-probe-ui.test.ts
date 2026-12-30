@@ -20,11 +20,11 @@ const load = (api?: Function, dialog?: Function, confirm?: Function) =>
 const T = load();
 
 const disabled = {
-  enabled: false, expected_model: '', fallback_models: [], direct_min: null, fallback_min: null,
+  enabled: false, actions: [] as string[], expected_model: '', fallback_models: [], direct_min: null, fallback_min: null,
   concentration_min: null, concentration_max_models: null, interval_hours: 2,
 };
 const enabled = {
-  enabled: true, expected_model: 'reference/exact-v2', fallback_models: ['reference/older-1', 'reference/older-2'],
+  enabled: true, actions: ['email', 'degrade'], expected_model: 'reference/exact-v2', fallback_models: ['reference/older-1', 'reference/older-2'],
   direct_min: 0.58, fallback_min: 0.253, concentration_min: 0.03, concentration_max_models: 5, interval_hours: 12,
 };
 const row = {
@@ -128,7 +128,7 @@ test('不支持模型不可编辑；不支持渠道不出按钮；API 的 suppor
 });
 
 // 最小 DOM 接线：让 editor 渲染真实 HTML 后给 readProbeDraft 回填控件，收集 GET/PUT，不依赖 Worker。
-function dialogFixture(confirmSwitch: () => boolean = () => true) {
+function dialogFixture(confirmSwitch: () => boolean = () => true, ready = false, runError = '') {
   let elements: Record<string, any> = {};
   let save: (dlg: any) => Promise<unknown>;
   let dlg: any;
@@ -142,7 +142,10 @@ function dialogFixture(confirmSwitch: () => boolean = () => true) {
       const selected = rows.find((r) => r.model === opts.body.model);
       assert.ok(selected);
       selected.config = opts.body.config;
-    } else return { models: rows, runtime_ready: false };
+    } else if (opts?.method === 'POST') {
+      if (runError) throw new Error(runError);
+      rows[0] = { ...rows[0], last_result: { ...row.last_result, status: 'pass' } };
+    } else return { models: rows, runtime_ready: ready };
   };
   const dialog = (_title: string, html: string, onSave: any, okLabel: string) => {
     body = html;
@@ -152,13 +155,15 @@ function dialogFixture(confirmSwitch: () => boolean = () => true) {
       set innerHTML(html: string) {
         editorHtml = html;
         // 只模拟本弹窗使用到的输入项；从实际渲染的值回填。
-        for (const id of ['probeEnabled', 'probeExpected', 'probeDirect', 'probeFallbackMin', 'probeConcentration', 'probeMax']) {
+        for (const id of ['probeEnabled', 'probeExpected', 'probeDirect', 'probeFallbackMin', 'probeConcentration', 'probeMax', 'probeAction-email', 'probeAction-webhook', 'probeAction-degrade', 'probeMailTo']) {
           const tag = new RegExp(`<input id="${id}"[^>]*>`).exec(html)?.[0] ?? '';
           elements['#' + id] = { checked: tag.includes(' checked'), value: (/value="([^"]*)"/.exec(tag) ?? [])[1] ?? '', validity: { badInput: false } };
         }
         elements['#probeInterval'] = { value: /<option value="(\d+)" selected>/.exec(html)?.[1] || '' };
         elements['#probeFallback'] = { value: /<textarea id="probeFallback"[^>]*>([\s\S]*?)<\/textarea>/.exec(html)?.[1] || '' };
         elements['#probeFields'] = {};
+        elements['#probeRun'] = html.includes('id="probeRun"') ? { disabled: /id="probeRun" disabled/.test(html) } : null;
+        elements['#probeRunStatus'] = {};
       },
     } };
     dlg = { querySelector: (selector: string) => elements[selector], setAttribute() {}, addEventListener() {} };
@@ -180,10 +185,10 @@ test('接线：GET 打开、切模型独立配置、只 PUT 当前模型、再�
   assert.equal(f.el('#probeModel').value, 'public-A');
   assert.equal(f.el('#probeDirect').value, '58');
   assert.match(f.body(), /每轮将向本渠道的上游发送 3 次请求，可能产生上游费用/);
-  assert.match(f.body(), /连续两次有效不匹配后发送告警邮件/);
+  assert.match(f.html(), /连续两次有效不匹配后的操作/);
   assert.match(f.body(), /并非模型身份的确证/);
-  assert.match(f.body(), /运行环境尚未就绪/);
-  assert.doesNotMatch(f.body(), /立即探测|手动探测/);
+  assert.match(f.html(), /运行环境尚未就绪/);
+  assert.equal(f.el('#probeRun').disabled, true);
   f.choose('decision-only');
   assert.equal(f.el('[data-ok]').disabled, true);
   await assert.rejects(f.save(), /不支持探针/);
@@ -217,6 +222,58 @@ test('未保存切换模型需要确认；浏览器数字输入无效不能保�
   f.el('#probeDirect').validity.badInput = true;
   await assert.rejects(f.save(), /有效数字/);
   assert.equal(f.calls.length, 1);
+});
+
+test('动作默认空、可多选并按模型保存；告警缺项不禁用复测，状态支持倒计时和安全转义', async () => {
+  const html = T.probeModelHtml({ ...row, blocked_until: Math.floor(Date.now() / 1000) + 900 }, {
+    runtime_ready: true, mail_issues: ['<发件地址>'], webhook_issues: ['签名密钥'],
+  });
+  assert.match(html, /临时停用中，剩余 (14|15) 分/);
+  assert.match(html, /15 分钟复测一次/);
+  assert.match(html, /通过即恢复/);
+  assert.match(html, /&lt;发件地址&gt;/);
+  assert.match(html, /签名密钥/);
+  assert.doesNotMatch(html, /id="probeRun" disabled|<发件地址>/);
+  const f = dialogFixture();
+  await f.open();
+  assert.equal(f.el('#probeAction-email').checked, true);
+  assert.equal(f.el('#probeAction-webhook').checked, false);
+  assert.equal(f.el('#probeAction-degrade').checked, true);
+  f.choose('public-B');
+  assert.equal(f.el('#probeAction-email').checked, false);
+  assert.equal(f.el('#probeAction-degrade').checked, false);
+  f.el('#probeAction-webhook').checked = true;
+  f.el('#probeAction-degrade').checked = true;
+  f.el('#probeMailTo').value = 'model@example.test';
+  await f.save();
+  assert.deepEqual(f.calls[1].opts?.body.config.actions, ['webhook', 'degrade']);
+  assert.equal(f.calls[1].opts?.body.config.mail_to, 'model@example.test');
+});
+
+test('手动复测：确认费用后仅对已启用模型发起 POST，成功后重新 GET，失败原样显示', async () => {
+  const f = dialogFixture(() => true, true);
+  await f.open();
+  await f.el('#probeRun').onclick();
+  assert.deepEqual(f.calls[1], { path: '/channels/17/model-probes/run', opts: { method: 'POST', body: { model: 'public-A', confirm: true } } });
+  assert.equal(f.calls[2].path, '/channels/17/model-probes');
+  assert.match(f.html(), /通过/);
+  f.choose('public-B');
+  assert.equal(f.el('#probeRun').disabled, true);
+  await f.el('#probeRun').onclick();
+  assert.equal(f.calls.length, 3);
+  const cancelled = dialogFixture(() => false, true);
+  await cancelled.open();
+  await cancelled.el('#probeRun').onclick();
+  assert.equal(cancelled.calls.length, 1);
+  const failed = dialogFixture(() => true, true, '<失败详情>');
+  await failed.open();
+  await failed.el('#probeRun').onclick();
+  assert.equal(failed.el('#probeRunStatus').textContent, '<失败详情>');
+  assert.equal(failed.el('#probeRun').disabled, false);
+  failed.el('#probeEditor').oninput();
+  assert.equal(failed.el('#probeRun').disabled, true);
+  await failed.el('#probeRun').onclick();
+  assert.equal(failed.calls.length, 2);
 });
 
 (async () => {

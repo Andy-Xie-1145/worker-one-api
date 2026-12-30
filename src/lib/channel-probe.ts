@@ -63,9 +63,10 @@ export function decisionProbeBody(channel: Pick<ChannelRow, 'type'>, model: stri
  * 只是为了可读。
  */
 export function buildProbeRequest(channel: ChannelRow, model: string, confirmImageGeneration = false): { ok: true; probe: ProbeRequest } | { ok: false; error: string } {
+  // 先由调用方校验渠道声明名，再按真实转发规则映射一次，避免模拟与实测使用不同模型。
+  const upstreamModel = mapModel(channel, model);
   if (channel.type === IMAGE_CHANNEL_TYPE) {
     if (!confirmImageGeneration) return { ok: false, error: '生图测试可能产生上游费用，请在渠道页确认生成 1 张' };
-    const upstreamModel = mapModel(channel, model);
     const built = getAdaptor(channel.type).buildRequest({ model: upstreamModel, prompt: 'A single blue paper crane on a white background', n: 1 }, {
       channel, requestedModel: model, upstreamModel, mode: 'images', path: IMAGE_GENERATIONS_PATH, config: parseConfig(channel),
     });
@@ -88,7 +89,7 @@ export function buildProbeRequest(channel: ChannelRow, model: string, confirmIma
     const dialect = channel.type === 'decisions' ? 'openai' : 'systemone';
     const ctx: AdaptorContext = {
       channel,
-      upstreamModel: model,
+      upstreamModel,
       requestedModel: model,
       mode: 'decisions',
       path: support.path,
@@ -96,7 +97,7 @@ export function buildProbeRequest(channel: ChannelRow, model: string, confirmIma
       decisionsFrom: dialect,
       decisionsTo: dialect,
     };
-    const built = adaptor.buildRequest(decisionProbeBody(channel, model), ctx);
+    const built = adaptor.buildRequest(decisionProbeBody(channel, upstreamModel), ctx);
     return {
       ok: true,
       probe: {
@@ -121,14 +122,14 @@ export function buildProbeRequest(channel: ChannelRow, model: string, confirmIma
 
   const ctx: AdaptorContext = {
     channel,
-    upstreamModel: model,
+    upstreamModel,
     requestedModel: model,
     mode: 'chat',
     path: native.path,
     config,
   };
   try {
-    const built = adaptor.buildRequest(minimalChatRequest(model), ctx);
+    const built = adaptor.buildRequest(minimalChatRequest(upstreamModel), ctx);
     return { ok: true, probe: { kind: native.kind, label: native.label, built, url: built.url } };
   } catch (e: any) {
     // 渠道配置不全（如 azure 缺 base_url）在构造期就炸——如实报，不要发请求。

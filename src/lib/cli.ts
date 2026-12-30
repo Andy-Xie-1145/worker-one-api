@@ -2,7 +2,8 @@ import type { Env, TokenRow, ChannelRow } from '../types';
 import { getOptions, setOptions, DEFAULT_OPTIONS, validateDefaultPrice, validatePricingOptions } from './options';
 import { ensureOwner, invalidateTokenCache } from './auth';
 import { applyCredit, reconcile } from './ledger';
-import { rebuildAbilities, deleteAbilities, listModels, resolveTestModel, parseConfig, parseTokenAcl, validateChannelConfig } from './channel';
+import { rebuildAbilities, deleteAbilities, listModels, resolveTestModel, parseConfig, parseTokenAcl, validateChannelConfig, normalizeChannelTags, parseChannelTags, validateTokenAclInput } from './channel';
+import { adminCommand, type CliRequest } from './cli-admin';
 import { buildProbeRequest } from './channel-probe';
 import { getHeartbeat, runWatchdog } from './watchdog';
 import { randomKey } from './crypto';
@@ -29,7 +30,7 @@ const CHANNEL_FIELDS: Record<string, (v: string) => unknown> = {
   config: (v) => v,
   system_prompt: (v) => v,
   // 渠道标签（多值）：tags=a,b → JSON 数组（供令牌渠道 ACL 按标签过滤）。
-  tags: (v) => JSON.stringify(v.split(',').map((s) => s.trim()).filter(Boolean)),
+  tags: (v) => { const result = normalizeChannelTags(v); return result.ok ? result.json : null; },
 };
 
 /**
@@ -43,11 +44,12 @@ const CHANNEL_FIELDS: Record<string, (v: string) => unknown> = {
 export function parseExpiry(v: string, nowMs: number = Date.now()): number | null {
   const s = String(v ?? '').trim();
   if (s === '-1') return -1;
-  if (/^\d+$/.test(s)) return Number(s);
+  if (/^\d+$/.test(s)) return Number(s) <= 8640000000000 ? Number(s) : null;
   const dur = /^(\d+(?:\.\d+)?)\s*([mhd])$/i.exec(s);
   if (dur) {
     const sec = Number(dur[1]) * ({ m: 60, h: 3600, d: 86400 } as Record<string, number>)[dur[2].toLowerCase()];
-    return Number.isFinite(sec) && sec > 0 ? Math.floor(nowMs / 1000) + Math.round(sec) : null;
+    const expiry = Math.floor(nowMs / 1000) + Math.round(sec);
+    return Math.round(sec) > 0 && expiry <= 8640000000000 ? expiry : null;
   }
   if (/^\d{4}-\d{2}-\d{2}/.test(s)) {
     const ms = Date.parse(s);
@@ -65,8 +67,12 @@ function expirySummary(sec: number): string {
 const TOKEN_FIELDS: Record<string, { column: string; norm: (v: string) => unknown }> = {
   name: { column: 'name', norm: (v) => v },
   models: { column: 'models', norm: (v) => v },
-  usd: { column: 'remain_quota', norm: (v) => Math.max(0, Math.round((Number(v.replace(/^\$/, '')) || 0) * QUOTA_PER_USD)) },
-  unlimited: { column: 'unlimited_quota', norm: (v) => (['1', 'true', 'on', 'yes'].includes(v.toLowerCase()) ? 1 : 0) },
+  usd: { column: 'remain_quota', norm: (v) => {
+    const amount = Number(v.replace(/^\$/, ''));
+    const quota = Math.round(amount * QUOTA_PER_USD);
+    return v.replace(/^\$/, '').trim() && amount >= 0 && Number.isSafeInteger(quota) ? quota : null;
+  } },
+  unlimited: { column: 'unlimited_quota', norm: (v) => /^(1|true|on|yes)$/i.test(v) ? 1 : /^(0|false|off|no)$/i.test(v) ? 0 : null },
   status: { column: 'status', norm: (v) => ({ '1': 1, on: 1, enable: 1, '2': 2, off: 2, disable: 2 })[v] ?? null },
   expired: { column: 'expired_time', norm: (v) => parseExpiry(v) ?? Number.NaN },
   // 渠道 ACL：channels_acl=whitelist:1,2,cn（只允许；条目=渠道 ID 或 分组名）|
@@ -74,12 +80,14 @@ const TOKEN_FIELDS: Record<string, { column: string; norm: (v: string) => unknow
   channels_acl: {
     column: 'channel_acl',
     norm: (v) => {
-      const t = v.trim().toLowerCase();
-      if (!t || t === 'off' || t === 'none') return '';
-      const m = /^(whitelist|blacklist)\s*:\s*([\w,\s\-]*)$/.exec(t);
+      const t = v.trim();
+      if (!t || /^(off|none)$/i.test(t)) return '';
+      const m = /^(whitelist|blacklist)\s*:\s*(.*)$/i.exec(t);
       if (!m) return null;
-      const ids = m[2].split(',').map((x) => x.trim()).filter((x) => x && (Number.isInteger(Number(x)) && Number(x) > 0 || /[a-z_]/.test(x)));
-      return JSON.stringify({ mode: m[1], channels: [...new Set(ids)].sort() });
+      const channels = m[2].split(',').map(x => x.trim()).filter(Boolean).map(x => /^\d+$/.test(x) ? Number(x) : x);
+      if (channels.some(x => typeof x === 'number' ? !Number.isSafeInteger(x) || x <= 0 : x.length > 64)) return null;
+      const parsed = validateTokenAclInput({ mode: m[1].toLowerCase(), channels });
+      return parsed.ok ? parsed.json : null;
     },
   },
 };
@@ -113,25 +121,32 @@ export interface CliResult {
 
 const now = () => Math.floor(Date.now() / 1000);
 
-/** 把一行命令拆成 token：token 开头的引号包裹空格；其余位置的引号是字面量（JSON 参数）。 */
+/** 仅在参数开头或等号后剥外层引号，保留内联 JSON 和表达式内部的引号。 */
 function tokenize(line: string): string[] {
   const tokens: string[] = [];
   let cur = '';
   let quote: '"' | "'" | null = null;
-  for (const ch of line.trim()) {
+  let started = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
     if (quote) {
-      if (ch === quote) quote = null;
+      if (ch === '\\' && line[i + 1] === quote) cur += line[++i];
+      else if (ch === quote) quote = null;
       else cur += ch;
-    } else if ((ch === '"' || ch === "'") && cur === '') {
+    } else if ((ch === '"' || ch === "'") && (!started || /^[\w.-]+=$/.test(cur))) {
       quote = ch;
-    } else if (ch === ' ' || ch === '\t') {
-      if (cur) tokens.push(cur);
+      started = true;
+    } else if (/\s/.test(ch)) {
+      if (started) tokens.push(cur);
       cur = '';
+      started = false;
     } else {
       cur += ch;
+      started = true;
     }
   }
-  if (cur) tokens.push(cur);
+  if (quote) throw new Error('引号未闭合，未执行命令');
+  if (started) tokens.push(cur);
   return tokens;
 }
 
@@ -140,25 +155,26 @@ function kvOf(tokens: string[]): Map<string, string> {
   const kv = new Map<string, string>();
   for (const t of tokens) {
     const eq = t.indexOf('=');
-    if (eq > 0) kv.set(t.slice(0, eq), t.slice(eq + 1));
+    if (eq <= 0) throw new Error('请使用 key=value，含空格的值请加引号');
+    if (kv.has(t.slice(0, eq))) throw new Error('字段重复，请每个字段只写一次');
+    kv.set(t.slice(0, eq), t.slice(eq + 1));
   }
   return kv;
 }
 
 /** `--flag value` / `--flag=value` 参数表；孤立的开关值为空串。 */
-function flagsOf(tokens: string[]): Map<string, string> {
+function flagsOf(tokens: string[], values: string[], switches: string[] = []): Map<string, string> {
   const flags = new Map<string, string>();
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i];
-    if (!t.startsWith('--')) continue;
     const eq = t.indexOf('=');
-    if (eq > 0) {
-      flags.set(t.slice(0, eq), t.slice(eq + 1));
-    } else if (i + 1 < tokens.length && !tokens[i + 1].startsWith('--')) {
-      flags.set(t, tokens[++i]);
-    } else {
-      flags.set(t, '');
-    }
+    const key = eq > 0 ? t.slice(0, eq) : t;
+    if (flags.has(key)) throw new Error('选项重复');
+    if (switches.includes(key) && eq < 0) { flags.set(key, ''); continue; }
+    if (!values.includes(key)) throw new Error('存在未知参数，请检查 help 中的选项');
+    const value = eq > 0 ? t.slice(eq + 1) : tokens[++i];
+    if (!value?.trim() || value.startsWith('--')) throw new Error(`${key} 缺少值`);
+    flags.set(key, value);
   }
   return flags;
 }
@@ -172,20 +188,29 @@ function table(headers: string[], rows: string[][]): string {
 
 const usd = (quota: number) => `$${quotaToUSD(quota).toFixed(4)}`;
 
-export async function runCli(env: Env, line: string): Promise<CliResult> {
-  const tokens = tokenize(line);
-  if (!tokens.length) return { ok: true, output: '' };
+export async function runCli(env: Env, line: string, request?: CliRequest): Promise<CliResult> {
   try {
-    return await dispatch(env, tokens);
+    const tokens = tokenize(line);
+    if (!tokens.length) return { ok: true, output: '' };
+    return await dispatch(env, tokens, request);
   } catch (e: any) {
     return { ok: false, output: `错误：${e?.message ?? e}` };
   }
 }
 
-async function dispatch(env: Env, tokens: string[]): Promise<CliResult> {
+async function dispatch(env: Env, tokens: string[], request?: CliRequest): Promise<CliResult> {
   const [head, sub] = tokens;
+  const helpFlag = (s?: string) => s === '--help' || s === '-h';
+  if (head === 'help' || helpFlag(head) || helpFlag(sub) || sub === 'help' || helpFlag(tokens[2])) {
+    const topic = head === 'help' || helpFlag(head) ? sub : head;
+    const general = ['status','models','owner','logs','health','reconcile','watchdog'];
+    return helpText(general.includes(topic) ? 'general' : topic);
+  }
+  if (head === 'probe' || (head === 'token' && sub === 'test') || (head === 'channel' && sub === 'test' && request)) {
+    if (!request) return { ok: false, output: '该命令需要通过管理终端或 /api/cli 执行' };
+    return adminCommand(tokens, request);
+  }
   switch (head) {
-    case 'help': return { ok: true, output: helpText(sub) };
     case 'status': return status(env);
     case 'models': {
       const models = await listModels(env);
@@ -256,25 +281,35 @@ async function channelCmd(env: Env, args: string[]): Promise<CliResult> {
   switch (sub) {
     case undefined: case 'list': {
       const rows = await env.DB.prepare('SELECT * FROM channels ORDER BY id').all<ChannelRow>();
-      const table2 = table(['ID', '状态', '类型', '名称', '优先级/权重', '模型'], (rows.results ?? []).map((ch) => [
-        String(ch.id), ch.status === 1 ? '启用' : `停用(${ch.status})`, ch.type, ch.name, `${ch.priority}/${ch.weight}`, ch.models,
+      const flags = flagsOf(rest, ['--tag'], ['--untagged']);
+      if (flags.size > 1) return { ok: false, output: '--tag 和 --untagged 不能同时使用' };
+      const channels = (rows.results ?? []).filter(ch => {
+        const tags = parseChannelTags(ch.tags);
+        return flags.has('--untagged') ? !tags.length : !flags.has('--tag') || tags.includes(flags.get('--tag')!.trim());
+      });
+      if (!channels.length) return { ok: true, output: flags.size ? '没有匹配的渠道' : '还没有渠道' };
+      const table2 = table(['ID', '状态', '类型', '名称', '优先级/权重', '标签', '模型'], channels.map((ch) => [
+        String(ch.id), ch.status === 1 ? '启用' : `停用(${ch.status})`, ch.type, ch.name, `${ch.priority}/${ch.weight}`, parseChannelTags(ch.tags).join(',') || '—', ch.models,
       ]));
       return { ok: true, output: table2 || '（还没有渠道）' };
     }
     case 'add': {
       // channel add <type> <name> <base_url> <api_key> --models a,b,c [--priority N] [--weight N]
       const [type, name, baseUrl, apiKey] = rest;
-      const flags = flagsOf(rest);
+      const flags = flagsOf(rest.slice(4), ['--models','--priority','--weight','--tags']);
       const models = flags.get('--models') ?? '';
-      if (!type || !name || !models) {
+      if (!type || !CHANNEL_FIELDS.type(type) || !name || !models || !baseUrl || !apiKey || apiKey.startsWith('--') || baseUrl.startsWith('--')) {
         return { ok: false, output: '用法：channel add <类型:openai|openai-responses|openai-images|anthropic|gemini|azure|decisions|systemone> <名称> <base_url> <api_key> --models m1,m2 [--priority 0] [--weight 1]（decisions/systemone = 决策接口，模型自动按决策模型计）' };
       }
-      await env.DB.prepare(
-        'INSERT INTO channels (type, key, status, name, weight, priority, created_time, base_url, models) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      const tags = normalizeChannelTags(flags.get('--tags') ?? '');
+      if (!tags.ok) return { ok: false, output: tags.error };
+      const priority = Number(flags.get('--priority') ?? 0), weight = Number(flags.get('--weight') ?? 1);
+      if (!Number.isSafeInteger(priority) || !Number.isSafeInteger(weight) || weight < 1) return { ok: false, output: '优先级必须为整数，权重必须为正整数' };
+      const created = await env.DB.prepare(
+        'INSERT INTO channels (type, key, status, name, weight, priority, created_time, base_url, models, tags) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *',
       )
-        .bind(type, apiKey ?? '', ChannelStatusEnabled, name, Math.max(1, Number(flags.get('--weight')) || 1), Number(flags.get('--priority')) || 0, now(), baseUrl ?? '', models)
-        .run();
-      const created = await env.DB.prepare('SELECT * FROM channels ORDER BY id DESC LIMIT 1').first<ChannelRow>();
+        .bind(type, apiKey, ChannelStatusEnabled, name, weight, priority, now(), baseUrl, models, tags.json)
+        .first<ChannelRow>();
       await rebuildAbilities(env, created!);
       return { ok: true, output: `渠道 #${created!.id}「${name}」已创建（${models}）` };
     }
@@ -284,7 +319,7 @@ async function channelCmd(env: Env, args: string[]): Promise<CliResult> {
       if (!ch) return { ok: false, output: `渠道 #${rest[0]} 不存在` };
       const { key, ...safe } = ch;
       // price_config 回显成对象（和读 JSON 文件一样直观），没有就省略。
-      const display = { ...safe, key: key ? `${key.slice(0, 4)}****${key.slice(-4)}` : '' } as Record<string, unknown>;
+      const display = { ...safe, key: key ? '****' : '', tags: parseChannelTags(ch.tags) } as Record<string, unknown>;
       if (ch.price_config) {
         try { display.price_config = JSON.parse(ch.price_config); } catch { /* 原样保留 */ }
       }
@@ -439,7 +474,8 @@ async function tokenCmd(env: Env, args: string[]): Promise<CliResult> {
     case 'new': {
       const name = rest[0];
       if (!name) return { ok: false, output: '用法：token new <名称> [--usd 10 | --unlimited] [--models a,b] [--expired 1h]' };
-      const flags = flagsOf(rest);
+      const flags = flagsOf(rest.slice(1), ['--usd','--models','--channels-acl','--expired'], ['--unlimited']);
+      if (name.startsWith('--') || (flags.has('--usd') && flags.has('--unlimited')) || (flags.has('--usd') && TOKEN_FIELDS.usd.norm(flags.get('--usd')!) === null)) return { ok: false, output: '名称或额度非法，请选择 --usd 非负金额 或 --unlimited' };
       const key = randomKey(24);
       const unlimited = flags.has('--unlimited') ? 1 : 0;
       const usdAmount = Number((flags.get('--usd') ?? '').replace(/^\$/, ''));
@@ -619,7 +655,7 @@ async function priceCmd(env: Env, args: string[]): Promise<CliResult> {
     }
     case 'default': {
       // 无参数 = 查看当前模式；--clear = 清除兜底价（严格计费）；in=/out= = 设置。
-      if (rest.includes('--clear') || rest.includes('off')) {
+      if (rest.length === 1 && (rest[0] === '--clear' || rest[0] === 'off')) {
         await setOptions(env, { DefaultPrice: null });
         return { ok: true, output: '已清除兜底价：严格计费启用——查不到价的请求将以 503 model_price_not_configured 拒绝（价格页或 price default in=X out=Y 可随时设回）' };
       }
@@ -781,10 +817,11 @@ async function health(env: Env): Promise<CliResult> {
  * help（无参数）输出全部分组 + 通用规则 + 计费速览；help <分组> 只出该组。
  * 改命令时这里必须同步改——帮助与实现漂移比没有帮助更糟。
  */
-function helpText(command?: string): string {
+function helpText(command?: string): CliResult {
   const intro = [
     '个人 API 聚合网关 · 内置命令行',
-    '用法：在终端页输入命令；同样的命令也可以用 curl -X POST /api/cli -H "Authorization: Bearer <管理令牌>" -d \'{"command":"..."}\' 使用。',
+    '用法：在终端页输入命令。也可通过管理 API 调用（下例为 Bash，GATEWAY 是网关地址，ADMIN_KEY 是管理令牌）：',
+    `  curl -sS "$GATEWAY/api/cli" -H "Authorization: Bearer $ADMIN_KEY" -H "Content-Type: application/json" -d '{"command":"status"}'`,
     '',
     '通用规则：',
     '  · 子命令空格分隔；参数 key=value；开关 --flag value；带空格的值用引号包裹，如 in="4 * (context > 272k ? 2 : 1)"。',
@@ -816,14 +853,16 @@ function helpText(command?: string): string {
   const channel = [
     '──────── 渠道（channel）',
     '',
-    'channel list',
+    'channel list [--tag 标签 | --untagged]',
+    '  按完整标签筛选（区分大小写）；--untagged 只列无标签渠道。例：channel list --tag 生产',
     '  渠道列表：ID / 状态 / 类型 / 名称 / 优先级/权重 / 模型。',
     '',
-    'channel add <类型> <名称> <base_url> <key> --models m1,m2 [--priority N] [--weight N]',
+    'channel add <类型> <名称> <base_url> <key> --models m1,m2 [--priority N] [--weight N] [--tags 生产,VIP]',
     '  新建渠道。类型（机器名 = 后台下拉显示的标签）：',
     '    openai           = OpenAI Chat Completion（出站走 chat/completions 方言；',
     '                       DeepSeek / Groq / Moonshot / OpenRouter / 智谱等一切兼容厂商都用它）',
     '    openai-responses = OpenAI Responses（出站走 /v1/responses）',
+    '    openai-images    = OpenAI 生图（/v1/images/generations）',
     '    anthropic        = Anthropic Messages',
     '    gemini           = Google Gemini',
     '    azure            = Azure OpenAI',
@@ -837,12 +876,14 @@ function helpText(command?: string): string {
     '  例：channel add openai deepseek https://api.deepseek.com sk-xxx --models deepseek-v4-pro --priority 5',
     '',
     'channel set <id> name=... type=... base_url=... key=... models=a,b priority=N weight=N status=1|2 model_mapping=... config=... system_prompt=...',
-    '  按字段修改（一次可改多个）；改 models 自动重建路由索引。',
+    '  按字段修改（一次可改多个）；改 models 自动重建路由索引。tags=生产,VIP 设置标签，tags= 清空。',
+    '  降智检测与告警见 help probe。',
     '',
     'channel show <id>',
     '  渠道详情 JSON（密钥打码；price_config 回显成对象）。',
     '',
-    'channel test <id> [模型]',
+    'channel test <id> [模型] [--confirm-image]',
+    '  真实上游请求可能收费；生图须加 --confirm-image。测试成功会清除该渠道的 402/403 熔断。',
     '  直连上游发一个最小请求测连通性，回写测试时间/耗时。请求按渠道类型走各自',
     '  原生协议（不是一律 chat/completions）：openai/azure → chat/completions、',
     '  openai-responses → responses、anthropic → v1/messages、gemini → models/{m}:generateContent、',
@@ -926,7 +967,7 @@ function helpText(command?: string): string {
     '  --channels-acl 渠道白/黑名单（与 --models 叠加：先限模型再选渠道）。',
     '  --expired 过期时间，写法同 token set 的 expired=（见下）；不写 = 永不过期。',
     '  例：token new 笔记本 --unlimited --models deepseek-v4-pro,gpt-4o',
-    '  例：token new GPT专线 --unlimited --channels-acl whitelist:4',
+    '  例：token new GPT专线 --unlimited --channels-acl whitelist:4,VIP（数字为渠道 ID，标签区分大小写）',
     '  例：token new 临时 --expired 10m',
     '  拿明文：token key <id>',
     '',
@@ -937,7 +978,11 @@ function helpText(command?: string): string {
     '  channels_acl=whitelist:1,2（只允许渠道 1、2）| blacklist:3（禁止渠道 3）| off（不限制）。',
     '  ※ 白名单冒号后留空（whitelist:）= 全禁，等价于停用该令牌；黑名单留空（blacklist:）= 全放。',
     '',
+    'token test <id> <模型> [--mode chat|images|decisions] [--tier 档位] [--live] [--confirm-image]',
+    '  默认模拟选路，不请求上游。--tier 仅适用于 chat。--live 实测选中的渠道，可能收费；生图另需 --confirm-image。',
+    '  例：token test 3 gpt-4o',
     'token key <id>',
+    '  网页终端使用复制功能；下述明文输出仅适用于管理 API。',
     '  显示完整密钥（sk- 前缀）——这是唯一的明文出口，输出单行方便 $(...) 捕获。',
     '  例：KEY=$(curl -s .../api/cli -d \'{"command":"token key 3"}\' | jq -r .data.output)',
     '',
@@ -1018,24 +1063,28 @@ function helpText(command?: string): string {
     '  例：opt set RetryTimes=5 SystemName=我的网关',
   ].join('\n');
 
-  const sections: Record<string, string> = { general, channel, token, price, billing, opt };
-  if (command && sections[command]) return sections[command];
-  return [
+  const probe = [
+    '──────── 模型降智探针（probe）',
+    'probe list <渠道ID>    列出模型、状态、最近结果和运行环境问题',
+    'probe show <渠道ID> <模型>    查配置、上游映射、最近结果、阻断时间及邮件状态',
+    'probe set <渠道ID> <模型> <JSON>    合并保存，未配置时默认为停用；修改会清除旧结果与阻断。',
+    `  例：probe set 1 my-model '{"enabled":false,"expected_model":"my-model","interval_hours":4}'`,
+    '  interval_hours 可选 2/4/6/12/24。启用需 expected_model 和校准值 direct_min（0≤值<1）；',
+    '  有 fallback_models 时还需 fallback_min、concentration_min 和 concentration_max_models。',
+    '  actions 可组合 email、webhook、degrade；mail_to 填单个邮箱，空串使用默认收件人。',
+    '  启用后定期请求上游，可能收费；degrade 会影响实际路由。',
+    'probe run <渠道ID> <模型> --confirm    复测已启用模型，会产生上游请求，可能收费。',
+  ].join('\n');
+  const sections: Record<string, string> = { general, channel, token, probe, price, billing, opt };
+  if (command) return Object.hasOwn(sections, command) ? { ok: true, output: sections[command] }
+    : { ok: false, output: `未知帮助分组，可用：${Object.keys(sections).join(' | ')}` };
+  return { ok: true, output: [
     ...intro,
     '',
-    '命令分组：general(默认) | channel | token | price | billing | opt',
+    `命令分组：${Object.keys(sections).join(' | ')}`,
+    '也可输入 channel --help、token test -h。命令是否成功请检查 data.ok，不能只看 HTTP 状态。',
     'help <分组名> 查看该组的详细说明与示例。',
     '',
-    general,
-    '',
-    channel,
-    '',
-    token,
-    '',
-    price,
-    '',
-    billing,
-    '',
-    opt,
-  ].join('\n');
+    ...Object.values(sections),
+  ].join('\n') };
 }

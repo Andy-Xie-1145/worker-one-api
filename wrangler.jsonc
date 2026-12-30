@@ -7,8 +7,9 @@
   "compatibility_flags": ["nodejs_compat"],
   "observability": { "enabled": true },
   "limits": { "cpu_ms": 1000 },
-  // Global opt-in. Channel/model drafts also default to disabled.
-  "vars": { "MODEL_PROBE_ENABLED": "0" },
+  // Only explicitly enabled channel/model pairs are scheduled.
+  "vars": { "MODEL_PROBE_ENABLED": "1" },
+  "services": [{ "binding": "LMFPD_SCORER", "service": "oneapi-scorer" }],
   "routes": [
     { "pattern": "oneapi.andyxievpn.ccwu.cc", "custom_domain": true }
   ],

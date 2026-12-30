@@ -1,4 +1,24 @@
-# Private LMFPD scorer (Node.js ≥22)
+# Private LMFPD scorer
+
+## Cloudflare Worker: service binding only
+
+Install the repository root dependencies (`npm ci`), then run the following from `services/lmfpd-scorer` with Node 22+ and the gateway's Wrangler login. Only the last three commands contact Cloudflare.
+
+```sh
+npm ci --ignore-scripts
+npm test
+npm run upload
+npm run deploy
+npm run smoke
+```
+
+`npm run build` derives the account and `CACHE` namespace from the root Wrangler file, writing `dist/wrangler.jsonc`. Do **not** deploy the incomplete template directly. The generated code only uses pinned offline SDK sections, extracts the original `rerank.wasm` for static import, and embeds the small reference manifest. The verified 12,459,328-byte detector is staged uncompressed under `dist/`. `upload` writes this binary to a dedicated content-addressed KV key. It never deletes or rewrites unrelated cache entries. Wait for KV propagation before testing; missing or corrupted data yields HTTP 503. Keep old keys for rollback. The free Worker CPU limit may be too low for cold starts; check CPU metrics on the production plan.
+
+`oneapi-scorer` has no domain, routes, preview URLs or workers.dev endpoint. Never enable them. Give the gateway a service binding to `oneapi-scorer` and call `POST https://scorer.internal/challenges` with `{}` or `POST https://scorer.internal/score` with the same JSON described below. Use `Content-Type: application/json`. No bearer token is needed on this binding. The hostname check is not authentication; isolation depends on the service-only deployment.
+
+`npm run smoke` creates a local Wrangler client using a temporary remote service binding (requires Cloudflare remote development permissions). It does not deploy a test route or call a model. It checks challenge generation, then compares deterministic synthetic samples against the original SDK, including all 84 model probabilities. If remote development is unavailable, use the gateway's private service binding from an authenticated administrative test; do not expose a public debug URL. `npm test` uses local KV and Wasm substitutes with real model data, not the network. For a bundle-only check use `npm run build` then `npx wrangler deploy --config dist/wrangler.jsonc --dry-run`.
+
+## Alternative: private Node.js ≥22 server
 
 Cloudflare Workers cannot run the unmodified SDK's runtime Wasm compilation. This small private service uses the official **`lmfpd-sdk@0.4.0`** unchanged: `generateChallenges(3)` and `detector.analyze(outputs, { strict: true })`. The Worker alone contacts the explicitly configured channel/model; the scorer never performs inference and cannot accept inference URLs, channel credentials, model names, user prompts, request headers, or SDK live detection options.
 

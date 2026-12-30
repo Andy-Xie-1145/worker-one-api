@@ -22,7 +22,7 @@ async function readBounded(path, max) {
 }
 
 /** No runtime network access, even on cold start. The only alternative is a trusted local file pair. */
-export async function loadPinnedDetector(env = process.env) {
+export async function loadArtifacts(env = process.env) {
   let bank, binary;
   const custom = env.LMFPD_DETECTOR_DIR;
   const bankSha = env.LMFPD_BANK_SHA256 || BANK_SHA;
@@ -47,6 +47,11 @@ export async function loadPinnedDetector(env = process.env) {
     binary = decompress(compressed);
   }
   if (sha256(bank) !== bankSha || sha256(binary) !== detectorSha) throw new Error('Detector checksum mismatch');
+  return { bank, binary, bankSha, detectorSha };
+}
+
+export async function loadPinnedDetector(env = process.env) {
+  const { bank, binary, bankSha, detectorSha } = await loadArtifacts(env);
   // SDK local source mode reads the same manifest/binary pair without network or background
   // refresh. A private snapshot ensures the verified bytes are what the SDK actually opens.
   const staging = await mkdtemp(join(tmpdir(), 'lmfpd-detector-'));

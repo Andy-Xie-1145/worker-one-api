@@ -179,6 +179,7 @@ export async function anyChannelServes(env: Env, members: string[], scope?: Chan
 export type ChannelSelection =
   | { kind: 'channel'; channel: ChannelRow; /** 别名解析后，该渠道在 abilities 里拥有的成员名（无别名 = 请求名）。 */ matchedModel: string }
   | { kind: 'all_denied_403'; earliest: Deny403Entry }
+  | { kind: 'all_probe_blocked'; retryAt: number }
   | { kind: 'acl_denied'; aclMode: 'whitelist' | 'blacklist' };
 
 /**
@@ -201,15 +202,24 @@ export async function selectChannel(
   scope: ChannelScope = 'non-images',
 ): Promise<ChannelSelection | null> {
   const members = aliasIndex ? componentOf(aliasIndex, model) : [model];
-  const rows = await env.DB.prepare(
-    `SELECT model, channel_id, priority, weight FROM abilities WHERE model IN (${members.map(() => '?').join(',')}) AND enabled = 1${channelScopeSql(scope)} ORDER BY model`,
-  )
-    .bind(...members)
-    .all<{ model: string; channel_id: number; priority: number; weight: number }>();
+  // 复用 abilities 的一次读，按探针主键查渠道声明名，不用请求别名或上游映射名。
+  type Candidate = { model: string; channel_id: number; priority: number; weight: number; blocked_until?: number | null };
+  const query = (extra: string) => env.DB.prepare(
+    `SELECT model, channel_id, priority, weight${extra} FROM abilities WHERE model IN (${members.map(() => '?').join(',')}) AND enabled = 1${channelScopeSql(scope)} ORDER BY model`,
+  ).bind(...members).all<Candidate>();
+  let rows;
+  try {
+    rows = await query(`, (SELECT p.blocked_until FROM model_probes p
+      WHERE p.channel_id = abilities.channel_id AND p.model = abilities.model AND p.enabled = 1) AS blocked_until`);
+  } catch (err) {
+    // 滚动升级期间兼容旧库；连接错误等不可被误当作「未熔断」。
+    if (!/no such (?:table: model_probes|column: (?:p\.)?blocked_until)\b/i.test(String(err))) throw err;
+    rows = await query('');
+  }
 
   // 每渠道取一个成员（同渠道多个成员同组时按字典序取首个，不重复计数）。
   const seenCh = new Set<number>();
-  let candidates: Array<{ model: string; channel_id: number; priority: number; weight: number }> = [];
+  let candidates: Candidate[] = [];
   for (const r of rows.results ?? []) {
     if (seenCh.has(r.channel_id) || exclude.includes(r.channel_id)) continue;
     seenCh.add(r.channel_id);
@@ -240,6 +250,12 @@ export async function selectChannel(
     if (!allowed.length) return { kind: 'acl_denied', aclMode: acl.mode };
     candidates = allowed;
   }
+
+  // 全机房共用，按 ACL 过滤后的候选计算恢复时间；不能让 429 的兜底绕过探针。
+  const now = Math.floor(Date.now() / 1000);
+  const available = candidates.filter((r) => !(Number(r.blocked_until) > now));
+  if (!available.length) return { kind: 'all_probe_blocked', retryAt: Math.min(...candidates.map((r) => Number(r.blocked_until))) };
+  candidates = available;
 
   /*
    * 再剔除正在 429 冷却中的渠道。

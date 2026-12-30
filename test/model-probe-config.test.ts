@@ -40,9 +40,11 @@ test('only admins can see probe capabilities for exactly the listed models', asy
   const response = await request(1);
   assert.equal(response.status, 200);
   const row = (model: string, upstream_model: string, supported: boolean) => ({
-    model, upstream_model, supported, config: null, last_result: null, next_run_at: null, mail_state: null,
+    model, upstream_model, supported, config: null, last_result: null, next_run_at: null, mail_state: null, blocked_until: 0,
   });
-  assert.deepEqual(await response.json(), { success: true, message: '', data: { runtime_ready: false, models: [
+  assert.deepEqual(await response.json(), { success: true, message: '', data: { runtime_ready: false,
+    runtime_issues: ['全局开关未开启', '评分服务 HTTPS 地址', '评分服务令牌'],
+    mail_issues: ['Resend API Key', '发件地址', '收件地址'], webhook_issues: ['Webhook HTTPS 地址', 'Webhook 签名密钥'], models: [
     row('alias', 'real-model', true), row('own', 'own', true), row('jev-latest', 'jev-latest', false),
     row('mapped-decision', '~typesafe/jev-latest', false), row('configured', 'custom-decision', false),
   ] } });
@@ -60,9 +62,9 @@ test('admins can save and reload a disabled draft for one listed model without e
   const { data } = await (await request(1)).json();
   assert.deepEqual(data.models[0], {
     model: 'alias', upstream_model: 'real-model', supported: true,
-    config: { enabled: false, expected_model: 'target', fallback_models: [], direct_min: 0,
+    config: { enabled: false, actions: [], expected_model: 'target', fallback_models: [], direct_min: 0,
       fallback_min: null, concentration_min: null, concentration_max_models: null, interval_hours: 2 },
-    last_result: null, next_run_at: null, mail_state: null,
+    last_result: null, next_run_at: null, mail_state: null, blocked_until: 0,
   });
   assert.equal(data.models[1].config, null);
 });
@@ -77,6 +79,24 @@ const calibratedConfig = {
   concentration_max_models: 3,
   interval_hours: 4,
 };
+
+test('old rows default to observation only; action sets are validated and normalized before persistence', async () => {
+  const { request, db } = fixture();
+  const save = (actions?: unknown) => request(1, 'PUT', { model: 'alias', config: { ...calibratedConfig, actions } });
+  for (const invalid of [null, 0, 'email', {}, ['mail'], ['email', 'email'], [true], ['degrade', null]]) {
+    assert.equal((await save(invalid)).status, 400, JSON.stringify(invalid));
+  }
+  const current = async () => (await (await request(1)).json()).data.models[0];
+  assert.equal((await save()).status, 200);
+  db.prepare('UPDATE model_probes SET config_json = ?').run(JSON.stringify(calibratedConfig));
+  assert.deepEqual((await current()).config.actions, []);
+  assert.equal((await save(['degrade', 'email', 'webhook'])).status, 200);
+  assert.deepEqual((await current()).config.actions, ['email', 'webhook', 'degrade']);
+  db.exec(`UPDATE model_probes SET blocked_until = 4102444800, last_result_json = '{"status":"suspected","reason":"unexpected_top_model","checked_at":2010}'`);
+  assert.equal((await current()).blocked_until, 4102444800);
+  assert.equal((await save([])).status, 200);
+  assert.equal((await current()).blocked_until, 0);
+});
 
 test('idempotent saves preserve safe result metadata, but a changed destination clears it', async () => {
   const { request, db } = fixture();
@@ -159,6 +179,19 @@ test('edits and disable/enable toggles preserve the scheduling floor from the la
   assert.equal((await save(calibratedConfig)).next_run_at, 16400);
 });
 
+test('admin can override one model recipient, reject a list, and clear the override', async () => {
+  const { request } = fixture();
+  const save = (mail_to: string) => request(1, 'PUT', { model: 'alias', config: { enabled: false, mail_to } });
+  assert.equal((await save('one@example.test,two@example.test')).status, 400);
+  assert.equal((await save('  one@example.test  ')).status, 200);
+  let models = (await (await request(1)).json()).data.models;
+  assert.equal(models[0].config.mail_to, 'one@example.test');
+  assert.equal(models[1].config, null);
+  assert.equal((await save('')).status, 200);
+  models = (await (await request(1)).json()).data.models;
+  assert.equal(models[0].config.mail_to, undefined);
+});
+
 test('runtime readiness reflects the scheduler setup without exposing any bindings', async () => {
   const { request } = fixture({
     MODEL_PROBE_ENABLED: '1', LMFPD_SCORER_URL: 'https://scorer.example', LMFPD_SCORER_TOKEN: 'private-scorer-token',
@@ -168,5 +201,14 @@ test('runtime readiness reflects the scheduler setup without exposing any bindin
   assert.equal(response.headers.get('Cache-Control'), 'no-store');
   const raw = await response.text();
   assert.equal(JSON.parse(raw).data.runtime_ready, true);
+  assert.deepEqual(JSON.parse(raw).data.mail_issues, []);
   assert.doesNotMatch(raw, /scorer\.example|private-scorer-token|private-resend-key|example\.com/);
+});
+
+test('missing notification bindings do not prevent scoring', async () => {
+  const { request } = fixture({ MODEL_PROBE_ENABLED: '1', LMFPD_SCORER_URL: 'https://scorer.example', LMFPD_SCORER_TOKEN: 'test-token' });
+  const { data } = await (await request(1)).json();
+  assert.equal(data.runtime_ready, true);
+  assert.deepEqual(data.runtime_issues, []);
+  assert.ok(data.mail_issues.length && data.webhook_issues.length);
 });

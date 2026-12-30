@@ -318,6 +318,164 @@ test('存在性优先于权限：受限令牌请求**存在但不被允许**的�
   } finally { mock.restore(); }
 });
 
+test('中继已返回拒绝时，进行中列表不再显示选路中（未选到渠道、ACL、余额）', async () => {
+  const { db, env } = setup('');
+  const mock = mockUpstream();
+  try {
+    for (const [model, acl, balance, status] of [
+      ['m-absent', '', 100000, 503],
+      [MODEL, '{"mode":"whitelist","channels":[]}', 100000, 403],
+      [MODEL, '', 0, 403],
+    ] as const) {
+      db.prepare('UPDATE tokens SET channel_acl = ?').run(acl);
+      db.prepare('UPDATE users SET quota = ?').run(balance);
+      const cache = (env as any).CACHE;
+      await cache.delete('token:' + 'a'.repeat(48));
+      const pending: Promise<unknown>[] = [];
+      const res = await worker.fetch(new Request('https://oneapi.test/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer sk-' + 'a'.repeat(48) },
+        body: JSON.stringify({ model, messages: [{ role: 'user', content: 'hi' }], max_tokens: 16 }),
+      }), env, { waitUntil: (p: Promise<unknown>) => pending.push(p) } as never);
+      assert.equal(res.status, status, model);
+      await Promise.all(pending);
+      const panel = await admin(env, 'GET', '/api/inflight');
+      assert.equal(panel.status, 200);
+      assert.deepEqual((await panel.json() as any).data.rows, [], `响应 ${status} 后不应残留进行中记录`);
+    }
+    assert.equal(mock.urls.length, 0);
+  } finally { mock.restore(); }
+});
+
+test('已建立的 SSE 仍显示流式阶段，结束后才清除活跃登记', async () => {
+  const { db, env } = setup('');
+  await (env as any).CACHE.put('capture:pause', '1');
+  const pending: Promise<unknown>[] = [];
+  const original = globalThis.fetch;
+  const enc = new TextEncoder();
+  let upstream!: ReadableStreamDefaultController<Uint8Array>;
+  globalThis.fetch = async () => new Response(new ReadableStream<Uint8Array>({
+    start(controller) {
+      upstream = controller;
+      controller.enqueue(enc.encode('data: {"id":"x","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}\n\n'));
+    },
+  }), { headers: { 'Content-Type': 'text/event-stream' } });
+  try {
+    const res = await worker.fetch(new Request('https://oneapi.test/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer sk-' + 'a'.repeat(48) },
+      body: JSON.stringify({ model: MODEL, messages: [{ role: 'user', content: 'hi' }], stream: true }),
+    }), env, { waitUntil: (p: Promise<unknown>) => pending.push(p) } as never);
+    assert.equal(res.status, 200);
+    await Promise.all(pending);
+    assert.deepEqual({ ...db.prepare('SELECT phase, channel_id FROM inflight_requests').get() }, { phase: 'stream', channel_id: 1 });
+    upstream.enqueue(enc.encode('data: [DONE]\n\n'));
+    upstream.close();
+    assert.match(await res.text(), /data: \[DONE\]/);
+    await Promise.all(pending);
+    assert.equal(db.prepare('SELECT 1 FROM inflight_requests').get(), undefined);
+  } finally { globalThis.fetch = original; }
+});
+
+const simulate = async (env: never, model = MODEL, mode = 'chat') => {
+  const res = await admin(env, 'POST', '/api/tokens/1/test', { model, mode });
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('Cache-Control'), 'no-store');
+  const payload = await res.json() as any;
+  assert.equal(payload.success, true);
+  assert.doesNotMatch(JSON.stringify(payload), /a{48}|k-a|k-b|https:\/\/|test-admin-key/);
+  return payload.data;
+};
+
+test('令牌模拟：按标签 ACL、别名与映射选路，和真实请求一致，不扣费或访问上游', async () => {
+  const { db, env } = setup(JSON.stringify({ mode: 'whitelist', channels: ['other'] }));
+  db.prepare('INSERT INTO options (key, value) VALUES (?, ?)').run('AliasGroups', JSON.stringify([[MODEL, 'alias']]));
+  db.prepare('UPDATE channels SET model_mapping=? WHERE id=2').run(JSON.stringify({ [MODEL]: 'native' }));
+  const mock = mockUpstream();
+  try {
+    const before = db.prepare('SELECT total_changes() n').get();
+    const r = await simulate(env, 'alias');
+    assert.equal(r.allowed, true);
+    assert.equal(r.channel_id, 2);
+    assert.equal(r.matched_model, MODEL);
+    assert.equal(r.upstream_model, 'native');
+    assert.ok(r.estimated_quota > 0);
+    assert.deepEqual(db.prepare('SELECT total_changes() n').get(), before);
+    assert.equal(mock.urls.length, 0);
+    const tested = await admin(env, 'POST', '/api/tokens/1/test', { model: 'alias', live: true });
+    const probe = (await tested.json() as any).data;
+    assert.equal(probe.passed, true);
+    assert.equal(probe.channel_id, 2);
+    assert.equal(mock.urls.length, 1);
+    assert.ok(mock.urls[0].startsWith('https://b.test/'));
+    assert.equal(db.prepare('SELECT 1 FROM credits').get(), undefined);
+    const real = await call(env, '/v1/chat/completions', { method: 'POST', body: JSON.stringify({ model: 'alias', messages: [{ role: 'user', content: 'hi' }], max_tokens: 16, simulation: true }) });
+    assert.equal(real.status, 200);
+    assert.ok(mock.urls[0].startsWith('https://b.test/'));
+    assert.ok(db.prepare('SELECT 1 FROM credits').get());
+  } finally { mock.restore(); }
+});
+
+test('令牌模拟：拒绝无权限、未配置、过期和额度不足，不写状态或触发路由缺口告警', async () => {
+  const { db, env } = setup(JSON.stringify({ mode: 'whitelist', channels: [] }));
+  (env as any).WECOM_HEALTH_WEBHOOK_URL = 'https://alert.invalid';
+  const mock = mockUpstream();
+  try {
+    const denied = await simulate(env);
+    assert.equal(denied.allowed, false);
+    assert.equal(denied.status, 403);
+    assert.match(denied.reason, /whitelist/);
+    assert.equal((await simulate(env, 'no-such-model')).status, 503);
+    db.exec("UPDATE tokens SET channel_acl='', models='other'");
+    assert.match((await simulate(env)).reason, /not allowed/);
+    db.exec("UPDATE tokens SET models='', expired_time=1");
+    assert.match((await simulate(env)).reason, /expired/);
+    assert.equal((db.prepare('SELECT status FROM tokens').get() as any).status, 1);
+    db.exec('UPDATE tokens SET expired_time=-1, unlimited_quota=0, remain_quota=1');
+    assert.match((await simulate(env)).reason, /令牌额度不足/);
+    db.exec('UPDATE tokens SET unlimited_quota=1; UPDATE users SET quota=0');
+    assert.match((await simulate(env)).reason, /账户余额不足/);
+    db.exec('UPDATE tokens SET status=2');
+    assert.match((await simulate(env)).reason, /disabled/);
+    for (const table of ['credits', 'relay_events', 'logs', 'inflight_requests']) assert.equal(db.prepare(`SELECT 1 FROM ${table}`).get(), undefined);
+    assert.equal(mock.urls.length, 0);
+  } finally { mock.restore(); }
+});
+
+test('令牌模拟：429 回退、402/403 熔断、无定价及管理鉴权', async () => {
+  const { db, env } = setup('');
+  const cache = (env as any).CACHE;
+  assert.equal((await call(env, '/api/tokens/1/test', { method: 'POST' })).status, 401);
+  assert.equal((await admin(env, 'POST', '/api/tokens/9/test', { model: MODEL })).status, 404);
+  assert.equal((await admin(env, 'POST', '/api/tokens/1/test', { model: '' })).status, 400);
+  assert.equal((await admin(env, 'POST', '/api/tokens/1/test', { model: MODEL, mode: 'bogus' })).status, 400);
+  await cache.put('cooldown:ch:1', '1');
+  assert.equal((await simulate(env)).channel_id, 2);
+  await cache.delete('cooldown:ch:1');
+  for (const id of [1, 2]) await cache.put(`deny403:${id}:${MODEL}:UNKNOWN`, { expiresAt: Date.now() + 60000 });
+  assert.equal((await simulate(env)).code, 'all_channels_denied_403');
+  for (const id of [1, 2]) await cache.delete(`deny403:${id}:${MODEL}:UNKNOWN`);
+  await cache.put('options:all', { DefaultPrice: null });
+  assert.equal((await simulate(env)).code, 'model_price_not_configured');
+  assert.equal(db.prepare('SELECT 1 FROM credits').get(), undefined);
+});
+
+test('令牌模拟：生图与决策按协议隔离，执行构造但不发送', async () => {
+  const { db, env } = setup('');
+  const mock = mockUpstream();
+  try {
+    db.prepare("UPDATE channels SET type='openai-images', config=? WHERE id=1").run(JSON.stringify({ image_generation_prices: { [MODEL]: 0.02 } }));
+    const image = await simulate(env, MODEL, 'images');
+    assert.equal(image.channel_id, 1);
+    assert.equal(image.estimated_quota, 10000);
+    assert.equal((await simulate(env)).channel_id, 2);
+    db.exec("UPDATE channels SET type='systemone' WHERE id=2");
+    assert.equal((await simulate(env, MODEL, 'decisions')).channel_id, 2);
+    assert.equal((await simulate(env)).status, 400);
+    assert.equal(mock.urls.length, 0);
+  } finally { mock.restore(); }
+});
+
 /* ---------------------------------------------------------------- runner */
 (async () => {
   let failed = 0;

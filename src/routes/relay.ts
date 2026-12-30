@@ -1,6 +1,7 @@
 import { Hono, type Context } from 'hono';
 import { type Env, type Vars, type ChannelRow, type TokenRow, type UserRow, ChannelStatusAutoDisabled } from '../types';
-import { authenticateToken } from '../lib/auth';
+import { authenticateToken, checkStoredToken } from '../lib/auth';
+import { decisionProbeBody } from '../lib/channel-probe';
 import { captureOf, captureUpstream } from '../lib/capture';
 import { getOptions, type Options } from '../lib/options';
 import { preConsume, postConsume, refund, type Usage } from '../lib/billing';
@@ -24,6 +25,7 @@ import { type AdaptorContext, type ChatRequest, type RelayMode, type InboundRawB
 import { readSSE, sseChunk, SSE_DONE, SSE_HEADERS, type SSEEvent } from '../relay/sse';
 import { estimateUsage, normalizeUsage } from '../relay/openai';
 import { deliveredImageCount, IMAGE_CHANNEL_TYPE, IMAGE_GENERATIONS_PATH, validateImageRequest } from '../relay/images';
+import { withoutRejectedReasoning } from '../relay/responses';
 import { DECISIONS_PATH, SYSTEMONE_PATH, decisionsPromptPayload, decisionsSupport, estimateDecisionsUsage } from '../relay/decisions';
 import {
   ResponsesInboundError, responsesToChatRequest, chatResponseToResponses,
@@ -347,12 +349,49 @@ function sameQuote(pinned: Quote, next: Quote): boolean {
   return pinned.kind === next.kind && pinned.serviceTier === next.serviceTier && sameBillingIdentity(pinned.identity, next.identity);
 }
 
+// Only the authenticated management handler can supply a simulation. Public
+// request fields and headers never control whether quota is charged.
+export function simulateTokenRoute(c: Context<{ Bindings: Env; Variables: Vars }>, token: TokenRow,
+  model: string, mode: 'chat' | 'images' | 'decisions', serviceTier?: string) {
+  const body: ChatRequest = mode === 'images' ? { model, prompt: 'test', n: 1 }
+    : mode === 'decisions' ? decisionProbeBody({ type: 'decisions' }, model)
+    : { model, messages: [{ role: 'user', content: 'hi' }], max_tokens: 16, ...(serviceTier ? { service_tier: serviceTier } : {}) };
+  const path = mode === 'images' ? IMAGE_GENERATIONS_PATH : mode === 'decisions' ? DECISIONS_PATH : 'chat/completions';
+  return handleRelay(c, mode, path, 'openai', undefined, { token, body });
+}
+
+type RelayVia = { urlModel?: string; forceStream?: boolean; dialect?: 'systemone' | 'openai' };
+type RelaySimulation = { token: TokenRow; body: ChatRequest };
+type InflightLifetime = { requestId?: string; streaming?: boolean };
+
 async function handleRelay(
-  c: any,
+  c: Context<{ Bindings: Env; Variables: Vars }>,
   mode: RelayMode,
   path: string,
   protocol: Protocol = 'openai',
-  via?: { urlModel?: string; forceStream?: boolean; dialect?: 'systemone' | 'openai' },
+  via?: RelayVia,
+  simulation?: RelaySimulation,
+): Promise<Response> {
+  const inflight: InflightLifetime = {};
+  try {
+    return await runRelay(c, mode, path, protocol, via, simulation, inflight);
+  } finally {
+    // Own every exit after registration, except an established SSE response:
+    // its stream owns the row until completion, failure or cancellation.
+    if (inflight.requestId && !inflight.streaming) {
+      c.executionCtx.waitUntil(deleteInflight(c.env, inflight.requestId));
+    }
+  }
+}
+
+async function runRelay(
+  c: any,
+  mode: RelayMode,
+  path: string,
+  protocol: Protocol,
+  via: RelayVia | undefined,
+  simulation: RelaySimulation | undefined,
+  inflight: InflightLifetime,
 ): Promise<Response> {
   const started = Date.now();
   const fail = (message: string, type: string, status: number, code?: string) => {
@@ -368,7 +407,7 @@ async function handleRelay(
   // Gemini ones with x-goog-api-key.
   const credential =
     c.req.header('Authorization') ?? c.req.header('x-api-key') ?? c.req.header('x-goog-api-key') ?? '';
-  const auth = await authenticateToken(c.env, credential);
+  const auth = simulation ? await checkStoredToken(c.env, simulation.token, true) : await authenticateToken(c.env, credential);
   if ('error' in auth) return fail(auth.error, 'authentication_error', auth.status);
   const { token, user } = auth;
 
@@ -377,7 +416,7 @@ async function handleRelay(
   /** 客户端原始请求体：同方言直通要用它（chat 中枢承载不了 cache_control 这类字段）。 */
   let rawInbound: any;
   try {
-    const raw = await c.req.json();
+    const raw = simulation?.body ?? await c.req.json();
     rawInbound = raw;
     if (protocol === 'anthropic') {
       inbound = raw as AnthropicRequest;
@@ -421,12 +460,14 @@ async function handleRelay(
    * 强拆时删除不会执行 → 行悬挂，读取端按 started_at 懒回收（lib/inflight.ts）。
    */
   const requestId = crypto.randomUUID();
-  let streaming = false;
-  // 登记用 await（不用 waitUntil）：后面各路径的删除依赖这行先落地，避免 DELETE 跑赢 INSERT。
-  await registerInflight(c.env, {
-    requestId, tokenId: token.id, tokenName: token.name, userId: user.id, username: user.username,
-    modelName: requestedModel, protocol, stream: body.stream === true, startedAt: Math.floor(started / 1000),
-  });
+  // 等登记完成再清理，避免 DELETE 跑赢 INSERT。模拟请求不登记。
+  if (!simulation) {
+    inflight.requestId = requestId;
+    await registerInflight(c.env, {
+      requestId, tokenId: token.id, tokenName: token.name, userId: user.id, username: user.username,
+      modelName: requestedModel, protocol, stream: body.stream === true, startedAt: Math.floor(started / 1000),
+    });
+  }
 
   // 别名并查集：一次解析（options 走 KV 缓存），授权检查与选路共用同一份。
   const aliasIndex = await getAliasIndex(c.env);
@@ -483,7 +524,7 @@ async function handleRelay(
    * 原始请求读。探针取值不缓存——表达式自己在求值时决定读什么。
    */
   const probes: ProbeContext = {
-    header: (key) => c.req.header(key),
+    header: (key) => simulation ? (key.toLowerCase() === 'content-type' ? 'application/json' : undefined) : c.req.header(key),
     param: (path) => pathGet(body, path),
   };
   let reservation: Reserved | null = null;
@@ -528,7 +569,7 @@ async function handleRelay(
    */
   const events: RelayEvent[] = [];
   const flushEvents = (): Promise<void> | undefined => {
-    if (!events.length || options.HealthEventsEnabled === false) return;
+    if (simulation || !events.length || options.HealthEventsEnabled === false) return;
     const written = recordRelayEvents(c.env, events.splice(0));
     c.executionCtx?.waitUntil?.(written);
     return written;
@@ -567,7 +608,7 @@ async function handleRelay(
           errorCode: 'no_channel',
         });
         const written = flushEvents();
-        c.executionCtx?.waitUntil?.(
+        if (!simulation) c.executionCtx?.waitUntil?.(
           Promise.resolve(written).then(() => alertRouteGap(c.env, { model: requestedModel })),
         );
         await release();
@@ -608,6 +649,16 @@ async function handleRelay(
       return fail(reason, 'permission_error', 403);
     }
 
+    if (selection?.kind === 'all_probe_blocked') {
+      // 重试时只剩受限渠道，沿用已发生的上游错误（尤其是 402/403），不覆盖为 503。
+      if (lastError || tierRefusals.length || pricingSkips) break;
+      flushEvents();
+      await release();
+      c.header('Retry-After', String(Math.max(1, selection.retryAt - Math.floor(Date.now() / 1000))));
+      return fail(`All eligible channels for model ${requestedModel} are temporarily blocked by model probes. Retry at ${new Date(selection.retryAt * 1000).toISOString()}.`,
+        'api_error', 503, 'all_channels_probe_blocked');
+    }
+
     if (!selection) {
       /*
        * 走到这里有两种完全不同的情况，必须分开：
@@ -637,7 +688,7 @@ async function handleRelay(
        * 路由缺口告警（lib/route-alert.ts）。排在事件落库之后，「近 1 小时次数」才含本次；
        * 挂 waitUntil，不占这条 503 的响应时间。alertRouteGap 自己吞异常、自己冷却去重。
        */
-      c.executionCtx?.waitUntil?.(
+      if (!simulation) c.executionCtx?.waitUntil?.(
         Promise.resolve(written).then(() => alertRouteGap(c.env, { model: requestedModel })),
       );
       await release();
@@ -664,6 +715,7 @@ async function handleRelay(
       });
       flushEvents();
       await release();
+      if (simulation) return fail('当前机房的可用渠道均处于 402/403 熔断期', 'permission_error', 403, 'all_channels_denied_403');
       return fail(selection.earliest.message ?? DENY_403_FALLBACK_MESSAGE, 'permission_error', 403);
     }
 
@@ -761,6 +813,22 @@ async function handleRelay(
       const amount = quote.kind === 'tokens'
         ? estimateCharge(quote.rates, body, mode, options)
         : quote.unitQuota * (quote.kind === 'image' ? body.n ?? 1 : 1);
+      if (simulation) {
+        // Stop before any reservation or network I/O. Use the same adaptor build
+        // as a live call, but never return its URL, headers or body.
+        if (amount > 0 && !token.unlimited_quota && token.remain_quota < amount) return fail('令牌额度不足', 'insufficient_quota', 403);
+        if (amount > 0 && user.quota < amount) return fail('账户余额不足', 'insufficient_quota', 403);
+        const prepared = prepareUpstream({ channel, body, requestedModel, servedModel, mode, path, protocol, decisionsDialect, serviceTier: tier.tier });
+        if (prepared.kind === 'error') {
+          quotaAttempts++;
+          lastError = { status: 500, stage: 'build', channelName: channel.name, body: errorBody('渠道无法构造该协议请求') };
+          continue;
+        }
+        return c.json({ channel_id: channel.id, channel_name: channel.name, channel_type: channel.type,
+          model: requestedModel, matched_model: servedModel, upstream_model: upstreamModel, colo,
+          service_tier: tier.tier ?? null, billing_model: identity.billingModel, price_source: identity.source,
+          estimated_quota: amount, skipped_channels: tried.slice(0, -1) });
+      }
       const reserveRef = `pre:${token.id}:${crypto.randomUUID()}`;
       const settleRef = `fin:${reserveRef.slice(4)}`;
       const pre = await preConsume(c.env, token, user, amount, reserveRef);
@@ -777,6 +845,7 @@ async function handleRelay(
       serviceTier: tier.tier,
     });
     if (result.kind === 'ok') {
+      inflight.streaming = result.streaming === true;
       // 成功即清掉退避计数，否则偶发限流会让这个渠道一直踩着上次的档位往上爬
       c.executionCtx?.waitUntil?.(clearRateLimit(c.env, channel.id));
       // 403 软熔断同理：这个组合又能用了（探测成功或正常成功），立刻恢复
@@ -876,9 +945,6 @@ async function handleRelay(
   flushEvents();
 
   await release();
-
-  // 整体失败退出（渠道全灭 / 全被定价关卡跳过）：请求没有变成流，直接销登记行。
-  c.executionCtx?.waitUntil?.(deleteInflight(c.env, requestId));
 
   // 一个上游请求都没发出去（全部渠道都不给调用方要的服务档位）：逐条说明哪个档位在哪条渠道上
   // 不行；错误码取首选渠道的那条。这是调用方的请求与渠道配置对不上，不是渠道故障。
@@ -995,7 +1061,7 @@ interface AttemptArgs {
  * 不出来的，而这里本来就知道。
  */
 type AttemptResult =
-  | { kind: 'ok'; response: Response }
+  | { kind: 'ok'; response: Response; streaming?: true }
   | { kind: 'error'; status: number; body: unknown; stage: AttemptStage; errorText: string };
 
 /**
@@ -1004,14 +1070,8 @@ type AttemptResult =
  */
 export type AttemptStage = 'build' | 'network' | 'body' | 'upstream' | 'stream';
 
-async function attemptUpstream(c: any, args: AttemptArgs): Promise<AttemptResult> {
-  const { channel, body, requestedModel, servedModel, mode, path, token, user, options, reservation, started, protocol, requestId } = args;
-
-  // 活跃面板：这一笔正在打哪个渠道。fire-and-forget，失败只留日志。
-  c.executionCtx?.waitUntil?.(
-    updateInflight(c.env, requestId, { phase: 'upstream', channelId: channel.id, channelName: channel.name }),
-  );
-
+function prepareUpstream(args: Pick<AttemptArgs, 'channel' | 'body' | 'requestedModel' | 'servedModel' | 'mode' | 'path' | 'protocol' | 'decisionsDialect' | 'serviceTier'>) {
+  const { channel, body, requestedModel, servedModel, mode, path, protocol } = args;
   const upstreamModel = mapModel(channel, servedModel);
   const config = parseConfig(channel);
   const ctx: AdaptorContext = { channel, upstreamModel, requestedModel, mode, path, config, inboundDialect: protocol };
@@ -1045,7 +1105,7 @@ async function attemptUpstream(c: any, args: AttemptArgs): Promise<AttemptResult
     if (!support.ok) {
       // 渠道名不进 message：客户端壳子（upstreamFailureMessage）已经统一写渠道名。
       const message = `does not support the decisions API: ${support.reason}`;
-      return { kind: 'error', status: 500, body: errorBody(message), stage: 'build', errorText: `Channel ${channel.name} ${message}` };
+      return { kind: 'error' as const, status: 500, body: errorBody(message), stage: 'build' as const, errorText: `Channel ${channel.name} ${message}` };
     }
     // 路径由渠道决定（decisions→/v1/decisions、systemone→/v1/systemone，config.decisions_path 可覆盖）。
     ctx.path = support.path;
@@ -1059,7 +1119,7 @@ async function attemptUpstream(c: any, args: AttemptArgs): Promise<AttemptResult
      * 500 = 跳过此渠道继续换下一个，而不是把整条路径打死。
      */
     const message = `is decisions-only (${channel.type}); it serves only POST /v1/decisions or POST /v1/systemone`;
-    return { kind: 'error', status: 500, body: errorBody(message), stage: 'build', errorText: `Channel ${channel.name} ${message}` };
+    return { kind: 'error' as const, status: 500, body: errorBody(message), stage: 'build' as const, errorText: `Channel ${channel.name} ${message}` };
   }
 
   let built;
@@ -1073,42 +1133,61 @@ async function attemptUpstream(c: any, args: AttemptArgs): Promise<AttemptResult
     built = (mode === 'chat' && rawInbound ? adaptor.passthrough?.(rawInbound, body, ctx) : null) ?? adaptor.buildRequest(body, ctx);
   } catch (e: any) {
     const message = `invalid channel config: ${e?.message ?? e}`;
-    return { kind: 'error', status: 500, body: errorBody(message), stage: 'build', errorText: `Channel ${channel.name} ${message}` };
+    return { kind: 'error' as const, status: 500, body: errorBody(message), stage: 'build' as const, errorText: `Channel ${channel.name} ${message}` };
   }
+
+  return { kind: 'ready' as const, upstreamModel, ctx, adaptor, built };
+}
+
+async function attemptUpstream(c: any, args: AttemptArgs): Promise<AttemptResult> {
+  const { channel, body, requestedModel, servedModel, mode, path, token, user, options, reservation, started, protocol, requestId } = args;
+
+  // 活跃面板：这一笔正在打哪个渠道。fire-and-forget，失败只留日志。
+  c.executionCtx?.waitUntil?.(
+    updateInflight(c.env, requestId, { phase: 'upstream', channelId: channel.id, channelName: channel.name }),
+  );
+
+  const prepared = prepareUpstream(args);
+  if (prepared.kind === 'error') return prepared;
+  const { upstreamModel, ctx, adaptor, built } = prepared;
 
   let upstream: Response;
-  // 响应头阶段单独限速（默认 60s，UpstreamHeadersTimeoutSec）：排队型上游死不给头时
-  // 快速失败换渠道。收到头立刻解除——**流式 body 不设总时长上限**（2026-11-13 废除
-  // 120s 一刀切：45 万 token 的正常长流会被拦腰截断），存活判据是 sse.ts 的空闲超时。
-  const headersMs = Math.max(1, Number(options.UpstreamHeadersTimeoutSec ?? 60)) * 1000;
-  const ctrl = new AbortController();
-  const headersTimer = setTimeout(() => ctrl.abort(new Error(`Upstream headers timeout (no response within ${headersMs / 1000}s)`)), headersMs);
-  try {
-    const send = () =>
-      fetch(built.url, {
-        method: 'POST',
-        headers: built.headers,
-        body: built.body,
-        signal: ctrl.signal,
-      });
-    /* 临时抓包（见 lib/capture.ts）：登记过就旁路记录这次上游尝试，语义不变。 */
-    const cap = captureOf(c.req.raw);
-    if (cap) {
-      cap.meta = { requestId, protocol, mode, requestedModel, servedModel, tokenId: token.id, tokenName: token.name, stream: Boolean(body.stream) };
-      upstream = await captureUpstream(
-        cap,
-        { channel, url: built.url, method: 'POST', headers: built.headers, body: built.body },
-        send,
-      );
-    } else upstream = await send();
-  } catch (e: any) {
-    const message = `fetch failed: ${e?.message ?? e}`;
-    return { kind: 'error', status: 502, body: errorBody(message, 'upstream_error'), stage: 'network', errorText: `Channel ${channel.name} ${message}` };
-  } finally {
-    clearTimeout(headersTimer); // 头到了就解除信号——此后绝不再 abort，长流不受任何总时长限制
-  }
+  let ctrl: AbortController;
+  // 仅在首次明确拒绝历史推理密文后原渠道补发一次，复用同一笔预扣。
+  let outboundBody = built.body;
+  for (let retried = false; ; retried = true) {
+    // 响应头阶段单独限速（默认 60s，UpstreamHeadersTimeoutSec）：排队型上游死不给头时
+    // 快速失败换渠道。收到头立刻解除——**流式 body 不设总时长上限**（2026-11-13 废除
+    // 120s 一刀切：45 万 token 的正常长流会被拦腰截断），存活判据是 sse.ts 的空闲超时。
+    const headersMs = Math.max(1, Number(options.UpstreamHeadersTimeoutSec ?? 60)) * 1000;
+    ctrl = new AbortController();
+    const headersTimer = setTimeout(() => ctrl.abort(new Error(`Upstream headers timeout (no response within ${headersMs / 1000}s)`)), headersMs);
+    try {
+      const send = () =>
+        fetch(built.url, {
+          method: 'POST',
+          headers: built.headers,
+          body: outboundBody,
+          signal: ctrl.signal,
+        });
+      /* 临时抓包（见 lib/capture.ts）：登记过就旁路记录这次上游尝试，语义不变。 */
+      const cap = captureOf(c.req.raw);
+      if (cap) {
+        cap.meta = { requestId, protocol, mode, requestedModel, servedModel, tokenId: token.id, tokenName: token.name, stream: Boolean(body.stream) };
+        upstream = await captureUpstream(
+          cap,
+          { channel, url: built.url, method: 'POST', headers: built.headers, body: outboundBody },
+          send,
+        );
+      } else upstream = await send();
+    } catch (e: any) {
+      const message = `fetch failed: ${e?.message ?? e}`;
+      return { kind: 'error', status: 502, body: errorBody(message, 'upstream_error'), stage: 'network', errorText: `Channel ${channel.name} ${message}` };
+    } finally {
+      clearTimeout(headersTimer); // 头到了就解除信号——此后绝不再 abort，长流不受任何总时长限制
+    }
 
-  if (!upstream.ok) {
+    if (upstream.ok) break;
     /*
      * 错误响应体读取/解析也可能失败（空响应、连接中断）——同样的兜底，
      * 保证错误路径总能拿到一个可回给客户端的形状。
@@ -1124,6 +1203,13 @@ async function attemptUpstream(c: any, args: AttemptArgs): Promise<AttemptResult
       parsed = JSON.parse(text);
     } catch {
       parsed = errorBody(text.slice(0, 2000) || `Upstream returned ${upstream.status}`, 'upstream_error');
+    }
+    if (!retried && upstream.status === 400 && protocol === 'responses' && channel.type === 'openai-responses') {
+      const clean = withoutRejectedReasoning(outboundBody, parsed);
+      if (clean) {
+        outboundBody = clean;
+        continue;
+      }
     }
     return { kind: 'error', status: upstream.status, body: parsed, stage: 'upstream', errorText: text };
   }
@@ -1179,7 +1265,6 @@ async function attemptUpstream(c: any, args: AttemptArgs): Promise<AttemptResult
         settleRef: reservation.settleRef,
         fixedBilling: fixedBilling(reservation, count),
       }));
-      c.executionCtx?.waitUntil?.(deleteInflight(c.env, requestId));
       return { kind: 'ok', response: Response.json(json, { headers: { 'X-OneAPI-Channel': String(channel.id) } }) };
     }
     const { body: converted, usage, serviceTier: reportedTier } = adaptor.convertResponse(json, ctx);
@@ -1204,7 +1289,6 @@ async function attemptUpstream(c: any, args: AttemptArgs): Promise<AttemptResult
         ...billingFor(reservation, started, typeof body.n === 'number' ? body.n : 1),
       }),
     );
-    c.executionCtx?.waitUntil?.(deleteInflight(c.env, requestId));
     const payload =
       protocol === 'anthropic' ? chatResponseToAnthropic(converted, requestedModel)
       : protocol === 'responses' ? chatResponseToResponses(converted, requestedModel)
@@ -1229,7 +1313,7 @@ async function attemptUpstream(c: any, args: AttemptArgs): Promise<AttemptResult
   if (priming.kind === 'failed') {
     return { kind: 'error', status: priming.status, body: priming.body, stage: 'stream', errorText: priming.errorText };
   }
-  return { kind: 'ok', response: streamResponse(c, upstream, adaptor, ctx, { ...args, reservation }, priming) };
+  return { kind: 'ok', streaming: true, response: streamResponse(c, upstream, adaptor, ctx, { ...args, reservation }, priming) };
 }
 
 /**

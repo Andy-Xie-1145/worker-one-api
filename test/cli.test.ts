@@ -367,6 +367,56 @@ test('billing：list / get / check 与严格开关', async () => {
   assert.match((await run(env, 'billing check')).output, /宽松计费/);
 });
 
+test('帮助入口一致，不执行写操作；不存在的分组报错', async () => {
+  const env = envOf();
+  for (const group of ['channel', 'token', 'probe', 'billing', 'price', 'opt']) {
+    const help = await run(env, `help ${group}`);
+    assert.ok(help.ok);
+    assert.deepEqual(await run(env, `${group} --help`), help);
+  }
+  assert.match((await run(env, 'token test -h')).output, /--live/);
+  assert.match((await run(env, 'help probe')).output, /mail_to/);
+  assert.equal((await run(env, 'help constructor')).ok, false);
+  assert.equal((await run(env, 'help 不存在')).ok, false);
+  assert.deepEqual(await run(env, '--help'), await run(env, 'help'));
+});
+
+test('帮助示例：表达式、JSON、带空格的值和未闭合引号', async () => {
+  const env = envOf();
+  const result = await run(env, 'price set my-model in="4 * (context > 272k ? 2 : 1)" out=20');
+  assert.ok(result.ok, result.output);
+  assert.ok((await run(env, 'opt set SystemName="我的 网关"')).ok);
+  assert.match((await run(env, 'status')).output, /我的 网关/);
+  for (const cmd of ['opt set SystemName="未闭合', 'opt set SystemName=失败 多余', 'opt set SystemName=1 SystemName=2']) {
+    assert.equal((await run(env, cmd)).ok, false);
+  }
+  assert.match((await run(env, 'status')).output, /我的 网关/);
+});
+
+test('渠道标签与令牌 ACL 保留大小写、中文和数字 ID 类型', async () => {
+  const env = envOf();
+  const created = await run(env, 'channel add openai 主力 https://up.test sk-test --models a --tags="VIP,生产,VIP"');
+  assert.ok(created.ok, created.output);
+  const id = /#(\d+)/.exec(created.output)![1];
+  assert.match((await run(env, 'channel list --tag VIP')).output, /主力/);
+  assert.doesNotMatch((await run(env, 'channel list --tag vip')).output, /主力/);
+  assert.doesNotMatch((await run(env, 'channel list --untagged')).output, /主力/);
+  assert.ok((await run(env, `channel set ${id} tags='["VIP", "生产"]'`)).ok);
+  assert.ok((await run(env, `token new 专线 --channels-acl whitelist:${id},VIP,生产`)).ok);
+  const row = await env.DB.prepare('SELECT channel_acl FROM tokens').first();
+  assert.deepEqual(JSON.parse(row.channel_acl).channels, [Number(id), 'VIP', '生产']);
+  assert.ok((await run(env, `channel set ${id} tags=`)).ok);
+  assert.match((await run(env, 'channel list --untagged')).output, /主力/);
+});
+
+test('选项拼错、额度非法、过期时间越界不写库', async () => {
+  const env = envOf();
+  for (const cmd of ['token new t --unlimited=false', 'token new t --usd oops', 'token new t --channels-acl', 'token new t --expired 999999999999999', 'token new t --usd 2 --unlimited', 'channel list --tag', 'channel list --tag VIP --untagged']) {
+    assert.equal((await run(env, cmd)).ok, false, cmd);
+  }
+  assert.equal((await env.DB.prepare('SELECT COUNT(*) AS n FROM tokens').first()).n, 0);
+});
+
 // ---------------------------------------------------------------- runner
 
 let failed = 0;

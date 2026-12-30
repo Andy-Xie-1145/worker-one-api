@@ -141,7 +141,7 @@ const QUOTA_PER_USD = 500000;
  * 所以页面每隔几分钟、以及每次切回标签页/获得焦点时，都跟 /api/status 对一次构建号：
  * 不一致先自动重载一次，重载后还不一致就挂横幅让人硬刷新，绝不带着旧逻辑继续跑。
  */
-const SPA_BUILD = '2026-12-24.1';
+const SPA_BUILD = '2026-12-27.3';
 const usd = (q) => '$' + (Number(q || 0) / QUOTA_PER_USD).toFixed(4);
 const num = (s) => { const n = Number(s); return Number.isFinite(n) ? n : 0; };
 const ts = (t) => (!t || t < 0) ? '—' : new Date(t * 1000).toLocaleString('zh-CN', { hour12: false });
@@ -498,6 +498,62 @@ function parseTags(s) {
   } catch { return []; }
 }
 
+function openTokenTest(token, channels) {
+  const split = (s) => String(s || '').split(',').map((m) => m.trim()).filter(Boolean);
+  const allowed = split(token.models);
+  const models = [...new Set([...allowed, ...channels.flatMap((ch) => split(ch.models))])];
+  const dlg = dialog(`令牌测试 · ${token.name} (#${token.id})`, `
+    <p class="muted" style="margin:0">按令牌权限和当前机房选路，向选中渠道发送真实渠道测试请求。上游可能收费，不扣令牌额度。</p>
+    <label for="simModel">请求模型</label>
+    <input id="simModel" list="simModels" autocomplete="off" placeholder="选择或输入模型名，也可输入别名" maxlength="256" value="${esc(allowed[0] || models[0] || '')}">
+    <datalist id="simModels">${models.map((m) => `<option value="${esc(m)}"></option>`).join('')}</datalist>
+    <div class="grid"><div><label for="simMode">接口</label><select id="simMode"><option value="chat">对话 · Chat</option><option value="images">生图 · Images</option><option value="decisions">决策 · Decisions</option></select></div>
+    <div id="simTierBox"><label for="simTier">服务档位（可选）</label><input id="simTier" placeholder="使用渠道默认值" maxlength="64"></div></div>
+    <div id="simResult" role="status" aria-live="polite" style="margin-top:14px;overflow-wrap:anywhere"></div>`, async (d) => {
+      const model = val(d, 'simModel').trim(), mode = val(d, 'simMode');
+      const serviceTier = mode === 'chat' ? val(d, 'simTier').trim() : '';
+      if (!model) { result.textContent = '请先选择或输入模型名'; input.focus(); return false; }
+      const initial = revision;
+      if (mode === 'images' && !confirm('将向上游真实生成一张图片，可能收费。确认继续？')) return false;
+      result.textContent = '正在选路并请求上游…';
+      try {
+        const r = await api('/tokens/' + token.id + '/test', { method: 'POST', body: { model, mode, live: true, confirm_image_generation: mode === 'images', ...(serviceTier ? { service_tier: serviceTier } : {}) } });
+        if (initial !== revision) return false;
+        if (!r.allowed) {
+          result.innerHTML = `<span class="tag err">选路拒绝 · ${esc(r.status)}</span> ${esc(r.reason)}`;
+        } else {
+          const route = [...new Set([r.model, r.matched_model, r.upstream_model])].map(esc).join(' → ');
+          result.innerHTML = `<span class="tag ${r.passed ? 'ok' : 'err'}">${r.passed ? '上游测试成功 · ' + esc(r.elapsed_ms) + ' ms' : '上游测试失败'}</span> <b>#${esc(r.channel_id)} ${esc(r.channel_name)}</b> · ${esc(r.channel_type)} · ${esc(r.colo)}
+            ${r.reason ? `<div>${esc(r.reason)}</div>` : ''}
+            <div class="mono" style="margin:8px 0">${route}</div>
+            <div>预计预扣 ${esc(r.estimated_quota)} quota · 计费模型 ${esc(r.billing_model)}${r.service_tier ? ' · 档位 ' + esc(r.service_tier) : ''}</div>
+            ${r.skipped_channels?.length ? `<div>已跳过渠道 #${esc(r.skipped_channels.join('、#'))}</div>` : ''}
+            <p class="muted" style="margin:6px 0 0">${mode === 'chat' ? '按 hi、最多输出 16 tokens 估算' : mode === 'images' ? '按生成 1 张图估算' : '按 1 个决策问题估算'}。实际选路可能随权重、冷却和机房变化。</p>`;
+        }
+      } catch (e) { if (initial === revision) result.textContent = e.message || '测试失败'; }
+      return false;
+    }, '请求上游测试');
+  const input = dlg.querySelector('#simModel'), mode = dlg.querySelector('#simMode'), result = dlg.querySelector('#simResult');
+  let revision = 0;
+  const refresh = () => {
+    revision++;
+    result.textContent = '';
+    dlg.querySelector('#simTierBox').hidden = mode.value !== 'chat';
+  };
+  const guessMode = () => {
+    const kinds = channels.filter((ch) => split(ch.models).includes(input.value.trim())).map((ch) => ch.type);
+    mode.value = kinds.length && kinds.every((t) => t === 'openai-images') ? 'images'
+      : kinds.length && kinds.every((t) => ['decisions', 'systemone'].includes(t)) ? 'decisions' : 'chat';
+    refresh();
+  };
+  input.oninput = guessMode;
+  mode.onchange = refresh;
+  dlg.querySelector('#simTier').oninput = refresh;
+  dlg.querySelector('[data-x]').textContent = '关闭';
+  guessMode();
+  input.select();
+}
+
 async function loadTokens(view) {
   const [rows, chans] = await Promise.all([api('/tokens'), api('/channels')]);
   const STATUS = { 1: ['启用', 'ok'], 2: ['已禁用', 'err'], 3: ['已过期', 'warn'], 4: ['额度耗尽', 'warn'] };
@@ -514,11 +570,16 @@ async function loadTokens(view) {
       <td>${usd(t.used_quota)}</td><td>${t.expired_time < 0 ? '永不' : ts(t.expired_time)}</td>
       <td class="mono">${esc(t.models || '全部')}</td>
       <td>${aclTag}</td>
-      <td><button data-edit="${t.id}">编辑</button> <button class="danger" data-del="${t.id}">删除</button></td></tr>`;
+      <td style="white-space:nowrap"><button data-token-test="${t.id}">测试</button> <button data-edit="${t.id}">编辑</button> <button class="danger" data-del="${t.id}">删除</button></td></tr>`;
     })}
   </div>`));
 
   view.querySelectorAll('[data-copy]').forEach((b) => (b.onclick = () => copyTokenKey(Number(b.dataset.copy), b)));
+
+  view.querySelectorAll('[data-token-test]').forEach((b) => (b.onclick = () => {
+    const token = rows.find((t) => t.id === Number(b.dataset.tokenTest));
+    if (token) openTokenTest(token, chans);
+  }));
 
   const form = (t = {}, chans = [], knownModels = []) => {
     const tModels = String(t.models ?? '').split(',').map((s) => s.trim()).filter(Boolean);
@@ -1131,6 +1192,7 @@ function openImageTest(ch, models, refresh) {
 
 // @model-probe-ui-begin —— 每次打开渠道探针弹窗都读取管理 API；配置草稿与 API 的百分比/比例转换可独立测试。
 const PROBE_INTERVALS = [2, 4, 6, 12, 24];
+const PROBE_ACTIONS = { email: '邮件告警', webhook: 'Webhook 告警', degrade: '临时停用本渠道的此模型' };
 const probeChannelVisible = (type) => ['openai', 'openai-responses', 'anthropic', 'gemini', 'azure'].includes(type);
 // 挪动十进制小数点再转 Number，避免 0.58 * 100 显示为 57.99999999999999。
 function probeShift(n, places) {
@@ -1142,6 +1204,8 @@ const probePercentText = (ratio) => ratio == null ? '—' : probePercentInput(ra
 function probeDraft(config) {
   return {
     enabled: config?.enabled === true,
+    actions: Object.keys(PROBE_ACTIONS).filter((key) => config?.actions?.includes(key)),
+    mail_to: config?.mail_to ?? '',
     expected_model: config?.expected_model ?? '',
     fallback_models: (config?.fallback_models ?? []).join('\n'),
     direct_min: probePercentInput(config?.direct_min),
@@ -1179,6 +1243,8 @@ function probeConfig(draft) {
   if (!PROBE_INTERVALS.includes(interval)) throw new Error('请选择有效的探测间隔');
   return {
     enabled: draft.enabled,
+    actions: draft.actions,
+    ...(draft.mail_to?.trim() ? { mail_to: draft.mail_to.trim() } : {}),
     expected_model: expected,
     fallback_models: fallback.sort(),
     direct_min: probeRatio(draft.direct_min, '直接命中概率阈值', draft.enabled, true),
@@ -1190,6 +1256,11 @@ function probeConfig(draft) {
 }
 function probeOptionHtml(models) {
   return models.map((m) => `<option value="${esc(m.model)}">${esc(m.model)}（${!m.supported ? '不支持' : m.config?.enabled ? '已启用' : '未启用'}）</option>`).join('');
+}
+function probeCountdown(until) {
+  const left = Math.max(0, Math.ceil(until - Date.now() / 1000));
+  if (!left) return '停用时间已到，请重新打开查看最新状态';
+  return `临时停用中，剩余 ${Math.floor(left / 60)} 分 ${String(left % 60).padStart(2, '0')} 秒`;
 }
 function probeResultHtml(row) {
   const r = row.last_result;
@@ -1209,6 +1280,7 @@ function probeResultHtml(row) {
   return `<div class="probe-result"><div class="row"><h3 style="flex:1">最近一轮结果</h3><span class="tag ${kind[1]}">${esc(kind[0])}</span></div>
     ${r ? `<p>${esc(Object.hasOwn(reasons, r.reason) ? reasons[r.reason] : r.reason)}</p>` : ''}
     <dl class="probe-facts"><dt>检测时间</dt><dd>${esc(ts(r?.checked_at))}</dd>
+      ${row.blocked_until > Date.now() / 1000 ? `<dt>路由状态</dt><dd><strong id="probeCountdown">${probeCountdown(row.blocked_until)}</strong>（至 ${esc(ts(row.blocked_until))}）</dd>` : ''}
       <dt>下次计划</dt><dd>${esc(ts(row.next_run_at))}</dd>
       <dt>告警邮件</dt><dd>${esc(mailText)}</dd>
       ${r?.prediction != null ? `<dt>预测模型</dt><dd class="mono">${esc(r.prediction)}</dd>` : ''}
@@ -1220,18 +1292,28 @@ function probeResultHtml(row) {
     ${r?.candidates?.length ? `<details style="margin-top:8px"><summary>候选模型及概率</summary><ul class="probe-candidates">${r.candidates.map((c) => `<li><span class="mono">${esc(c.model)}</span>：${esc(probePercentText(c.probability))}</li>`).join('')}</ul></details>` : ''}
     <p class="muted" style="font-size:12px;margin:8px 0 0">时间按浏览器本地时区显示。</p></div>`;
 }
-function probeModelHtml(row) {
+function probeModelHtml(row, runtime = {}) {
   if (!row) return '<p class="muted" role="status">该渠道尚无可配置的模型，请先保存渠道的模型列表。</p>';
   const d = probeDraft(row.config);
   const pct = (id, value, max = 100) => `<input id="${id}" type="number" inputmode="decimal" min="0" max="${max}" step="any" value="${esc(value)}" placeholder="未设置">`;
   return `<p class="muted">实际请求的上游模型：<span class="mono">${esc(row.upstream_model)}</span></p>
     ${probeResultHtml(row)}
+    ${row.supported ? `<div class="row"><button type="button" id="probeRun"${d.enabled && runtime.runtime_ready ? '' : ' disabled'}>手动复测</button>
+      <span class="muted" id="probeRunStatus" role="status">${!d.enabled ? '请先启用并保存当前模型。' : !runtime.runtime_ready ? '请先补齐评分配置。' : '将使用已保存的配置，可能产生上游费用。'}</span></div>` : ''}
     ${row.supported ? '' : '<p class="muted" role="status">此模型不支持探针，不能配置或运行。</p>'}
     ${row.supported || row.config ? `<fieldset id="probeFields"${row.supported ? '' : ' disabled'}><legend style="font-weight:600;padding:0">${row.supported ? '当前模型配置' : '已有配置（仅供查看）'}</legend>
       <div class="probe-grid">
         <label class="probe-enable"><input id="probeEnabled" type="checkbox"${d.enabled ? ' checked' : ''}> 启用定时探针</label>
         <div><label for="probeInterval">探测间隔（小时）</label><select id="probeInterval">${PROBE_INTERVALS.map((h) => `<option value="${h}"${String(h) === d.interval_hours ? ' selected' : ''}>${h} 小时</option>`).join('')}</select></div>
       </div>
+      <fieldset><legend>连续两次有效不匹配后的操作（可多选，留空只记录）</legend>
+        ${Object.entries(PROBE_ACTIONS).map(([key, label]) => `<label class="probe-enable"><input id="probeAction-${key}" type="checkbox"${d.actions.includes(key) ? ' checked' : ''}> ${label}</label>`).join('')}
+        <label for="probeMailTo">此模型的收件邮箱（可选）</label>
+        <input id="probeMailTo" type="email" autocomplete="off" maxlength="254" value="${esc(d.mail_to)}" placeholder="留空使用全局收件邮箱">
+        ${[['邮件', runtime.mail_issues?.filter(issue => issue !== '收件地址')], ['Webhook', runtime.webhook_issues]].map(([label, issues]) => issues?.length ? `<p class="probe-notice">${label}告警未就绪，请检查：${esc(issues.join('、'))}。不影响评分。</p>` : '').join('')}
+        ${runtime.mail_issues?.includes('收件地址') ? '<p class="muted">未设置全局收件邮箱；要给此模型发邮件，请填写上面的邮箱。</p>' : ''}
+        <p class="muted" style="font-size:12px">临时停用仅影响此渠道的当前模型，覆盖所有机房，持续 30 分钟。停用期间每 15 分钟复测一次，可能额外收费。通过即恢复，证据不足不延长也不提前解除。</p>
+      </fieldset>
       <label for="probeExpected">参考模型 ID（启用时必填）</label>
       <input id="probeExpected" class="mono" maxlength="256" value="${esc(d.expected_model)}" placeholder="精确模型 ID" aria-describedby="probeDirectHelp">
       <label for="probeDirect">直接命中概率阈值（%，启用时必填）</label>${pct('probeDirect', d.direct_min)}
@@ -1253,6 +1335,8 @@ function readProbeDraft(dlg) {
   }
   return {
     enabled: dlg.querySelector('#probeEnabled').checked,
+    actions: Object.keys(PROBE_ACTIONS).filter((key) => dlg.querySelector('#probeAction-' + key).checked),
+    mail_to: val(dlg, 'probeMailTo'),
     expected_model: val(dlg, 'probeExpected'), fallback_models: val(dlg, 'probeFallback'),
     direct_min: val(dlg, 'probeDirect'), fallback_min: val(dlg, 'probeFallbackMin'),
     concentration_min: val(dlg, 'probeConcentration'), concentration_max_models: val(dlg, 'probeMax'),
@@ -1261,20 +1345,20 @@ function readProbeDraft(dlg) {
 }
 async function openModelProbe(ch) {
   const path = '/channels/' + ch.id + '/model-probes';
-  const result = await api(path);
-  const rows = result.models || [];
+  let result = await api(path);
+  let rows = result.models || [];
   let selected = (rows.find((row) => row.supported) || rows[0])?.model ?? '';
   let dirty = false, busy = false;
   const title = `降智探针 · 渠道 #${ch.id} ${ch.name}`;
   const dlg = dialog(title, `<div class="model-probe">
-    <p class="probe-notice">默认关闭。每轮将向本渠道的上游发送 3 次请求，可能产生上游费用；连续两次有效不匹配后发送告警邮件。探针是统计判定，并非模型身份的确证。</p>
-    ${result.runtime_ready ? '' : '<p class="probe-notice" role="status">探针运行环境尚未就绪。可保存配置，但暂不会运行。</p>'}
+    <p class="probe-notice">每个模型默认关闭。每轮将向本渠道的上游发送 3 次请求，可能产生上游费用。探针是统计判定，并非模型身份的确证。</p>
     <label for="probeModel">选择要配置的模型</label><select id="probeModel"${rows.length ? '' : ' disabled'}>${rows.length ? probeOptionHtml(rows) : '<option value="">暂无模型</option>'}</select>
     <div id="probeEditor"></div>
   </div>`, async (form) => {
     const row = rows.find((r) => r.model === val(form, 'probeModel'));
     if (!row?.supported) throw new Error('此模型不支持探针');
     const config = probeConfig(readProbeDraft(form));
+    if (row.blocked_until > Date.now() / 1000 && JSON.stringify(config) !== JSON.stringify(probeConfig(probeDraft(row.config))) && !confirm('修改配置将解除当前临时停用，确定保存？')) return false;
     const fields = form.querySelector('#probeFields');
     const cancel = form.querySelector('[data-x]');
     const select = form.querySelector('#probeModel');
@@ -1289,13 +1373,51 @@ async function openModelProbe(ch) {
   dlg.setAttribute('aria-label', title);
   const select = dlg.querySelector('#probeModel');
   const editor = dlg.querySelector('#probeEditor');
+  let timer;
   const render = () => {
+    clearInterval(timer);
     const row = rows.find((r) => r.model === selected);
-    editor.innerHTML = probeModelHtml(row);
+    editor.innerHTML = (result.runtime_ready ? '' : `<p class="probe-notice" role="status">探针运行环境尚未就绪。可保存配置，但暂不会运行。${result.runtime_issues?.length ? '请检查：' + esc(result.runtime_issues.join('、')) : ''}</p>`) + probeModelHtml(row, result);
     dlg.querySelector('[data-ok]').disabled = !row?.supported;
     dirty = false;
+    const countdown = dlg.querySelector('#probeCountdown');
+    if (countdown) timer = setInterval(() => {
+      countdown.textContent = probeCountdown(row.blocked_until);
+      if (row.blocked_until <= Date.now() / 1000) clearInterval(timer);
+    }, 1000);
+    const run = dlg.querySelector('#probeRun');
+    if (run) run.onclick = async () => {
+      if (busy || dirty || !row?.supported || !row.config?.enabled || !result.runtime_ready) return;
+      if (!confirm(`复测 ${row.model} 将向上游发送 3 次请求，可能收费，并按已保存的规则触发告警、停用或恢复。确定继续？`)) return;
+      const status = dlg.querySelector('#probeRunStatus');
+      const fields = dlg.querySelector('#probeFields'), save = dlg.querySelector('[data-ok]'), cancel = dlg.querySelector('[data-x]');
+      busy = run.disabled = select.disabled = fields.disabled = save.disabled = cancel.disabled = true;
+      status.textContent = '正在复测…';
+      try {
+        await api(path + '/run', { method: 'POST', body: { model: row.model, confirm: true } });
+        status.textContent = '复测完成，正在刷新结果…';
+        result = await api(path);
+        rows = result.models || [];
+        select.innerHTML = probeOptionHtml(rows);
+        select.value = selected;
+        render();
+        toast('复测完成', 'ok');
+      } catch (err) {
+        status.textContent = err.message;
+      } finally {
+        busy = run.disabled = select.disabled = fields.disabled = cancel.disabled = false;
+        save.disabled = !rows.find((r) => r.model === selected)?.supported;
+      }
+    };
   };
-  editor.oninput = editor.onchange = () => { dirty = true; };
+  editor.oninput = editor.onchange = () => {
+    dirty = true;
+    const run = dlg.querySelector('#probeRun');
+    if (run) {
+      run.disabled = true;
+      dlg.querySelector('#probeRunStatus').textContent = '请先保存变更，再重新打开复测。';
+    }
+  };
   select.value = selected;
   select.onchange = () => {
     if (dirty && !confirm('切换模型会丢弃当前未保存的设置。确定切换？')) {
@@ -1306,27 +1428,60 @@ async function openModelProbe(ch) {
     render();
   };
   dlg.addEventListener('cancel', (event) => { if (busy) event.preventDefault(); });
-  dlg.addEventListener('close', () => dlg.remove(), { once: true });
+  dlg.addEventListener('close', () => { clearInterval(timer); dlg.remove(); }, { once: true });
   render();
   return dlg;
 }
 // @model-probe-ui-end
+
+// Separate filter values from tag text so even tags named "all" or "none" work.
+let channelTagFilter = 'all';
+function matchesChannelTag(tags, filter) {
+  return filter === 'all' || (filter === 'none' ? tags.length === 0 : tags.some((tag) => 'tag:' + tag === filter));
+}
 
 async function pageChannels(view) {
   const [rows, meta] = await Promise.all([api('/channels'), api('/channels/meta')]);
   const STATUS = { 1: ['启用', 'ok'], 2: ['手动禁用', 'err'], 3: ['自动禁用', 'warn'] };
 
   view.replaceChildren($(`<div class="card">
-    <div class="row" style="margin-bottom:12px"><h2 style="margin:0;flex:1">渠道</h2><button class="primary" id="new">新建渠道</button></div>
-    ${table(['ID', '名称', '类型', '状态', '优先级/权重', '标签', '模型', '已用', '响应', '操作'], rows, (ch) => `<tr>
+    <div class="row" style="margin-bottom:12px"><h2 style="margin:0;flex:1">渠道</h2>
+      <span class="muted" id="channelCount" role="status"></span>
+      <select id="channelTag" aria-label="按渠道标签筛选" style="width:auto;max-width:48%">
+        <option value="all">全部标签</option><option value="none">未打标签</option>
+        ${[...new Set(rows.flatMap((ch) => parseTags(ch.tags)))].sort((a,b) => a.localeCompare(b)).map((tag) => `<option value="tag:${esc(tag)}">${esc(tag)}</option>`).join('')}
+      </select><button class="primary" id="new">新建渠道</button></div>
+    ${table(['ID', '名称', '类型', '状态', '优先级/权重', '标签', '模型', '已用', '响应', '操作'], rows, (ch) => `<tr data-channel-row="${ch.id}">
       <td>${ch.id}</td><td>${esc(ch.name)}</td><td>${ch.type === IMAGE_CHANNEL ? '<span class="tag">OpenAI Images</span>' : esc(ch.type)}</td>
       <td><span class="tag ${STATUS[ch.status]?.[1] || ''}">${STATUS[ch.status]?.[0] || ch.status}</span></td>
       <td>${ch.priority} / ${ch.weight}</td>
-      <td>${parseTags(ch.tags).map((t2) => `<span class="tag">${esc(t2)}</span>`).join(' ') || '<span class="muted">—</span>'}</td>
+      <td>${parseTags(ch.tags).map((t2) => `<button class="tag" data-filter-tag="${esc(t2)}" title="按此标签筛选">${esc(t2)}</button>`).join(' ') || '<span class="muted">—</span>'}</td>
       <td class="mono" style="max-width:260px;overflow:hidden;text-overflow:ellipsis">${esc(ch.models)}</td>
       <td>${usd(ch.used_quota)}</td><td>${ch.response_time ? ch.response_time + 'ms' : '—'}</td>
       <td style="white-space:nowrap"><button data-test="${ch.id}">测试</button>${ch.type === IMAGE_CHANNEL ? ` <button data-image-example="${ch.id}">调用示例</button>` : ''}${probeChannelVisible(ch.type) ? ` <button data-model-probe="${ch.id}">降智探针</button>` : ''} <button data-edit="${ch.id}">编辑</button> <button class="danger" data-del="${ch.id}">删除</button></td></tr>`) }
   </div>`));
+
+  const picker = view.querySelector('#channelTag');
+  const channelRows = view.querySelectorAll('[data-channel-row]');
+  const tagsById = new Map(rows.map((ch) => [String(ch.id), parseTags(ch.tags)]));
+  const applyFilter = () => {
+    channelTagFilter = picker.value;
+    let count = 0;
+    for (const tr of channelRows) {
+      tr.hidden = !matchesChannelTag(tagsById.get(tr.dataset.channelRow), channelTagFilter);
+      if (!tr.hidden) count++;
+    }
+    view.querySelector('#channelCount').textContent = `${count} / ${rows.length} 个渠道`;
+  };
+  picker.value = channelTagFilter;
+  if (!picker.value) picker.value = 'all';
+  picker.onchange = applyFilter;
+  view.querySelectorAll('[data-filter-tag]').forEach((b) => (b.onclick = () => {
+    const tag = 'tag:' + b.dataset.filterTag;
+    picker.value = picker.value === tag ? 'all' : tag;
+    applyFilter();
+  }));
+  applyFilter();
 
   const form = (ch = {}) => {
     // 模型重定向下拉选项：内置价表 ∪ 渠道模型 ∪ 既有映射键
@@ -2172,14 +2327,37 @@ async function pageLogs(view) {
 
 // ---------------------------------------------------------------- 终端
 
+// 引号可以包住命令字。只做保守的隐私分类，实际发送仍用原文，不重写 JSON 或参数。
+function terminalPrivacy(line) {
+  const words = line.replace(/["']/g, '').trim().split(/\s+/);
+  const op = words.slice(0, 2).join(' ').toLowerCase();
+  if (['channel add', 'channel set', 'token key', 'probe set', 'opt set'].includes(op)) return op;
+  if (/(?:\b(?:api[_-]?key|key|password|secret|authorization|mail_to)\s*[:=]|\bBearer\s+|\b(?:sk-|re_)[\w-]{8,}|[^\s@]+@[^\s@]+\.[^\s@]+)/i.test(line)) return '敏感命令';
+  return '';
+}
+
 async function pageTerminal(view) {
   view.replaceChildren($(`<div class="card">
     <h2>终端</h2>
-    <p class="muted" style="margin-bottom:6px">终端里的命令与 REST 完全等价（同一套库函数），也可以在真终端里用 curl 调。注意：<code>token key &lt;id&gt;</code> 等命令会打印明文密钥，共享屏幕 / 录屏时先确认。</p>
-    <p class="mono" style="white-space:pre-wrap;word-break:break-all;margin:0 0 12px">curl -X POST ${esc(location.origin)}/api/cli -H "Authorization: Bearer &lt;管理令牌&gt;" -H "Content-Type: application/json" -d '{"command":"status"}'</p>
+    <div class="row" style="margin-bottom:8px">
+      <span class="muted">查看帮助</span>
+      <button type="button" data-term-help="help">全部命令</button>
+      <button type="button" data-term-help="help token">令牌</button>
+      <button type="button" data-term-help="help channel">渠道</button>
+      <button type="button" data-term-help="help probe">探针</button>
+    </div>
+    <details style="margin-bottom:12px"><summary>常用命令与 curl 示例</summary>
+      <p><code>channel list --tag 生产</code> 按标签筛选；<code>channel list --untagged</code> 查看未打标签的渠道。</p>
+      <p><code>token test &lt;id&gt; &lt;模型&gt; [--live]</code> 默认只检查选路。加 <code>--live</code> 会请求上游，可能收费。</p>
+      <p><code>probe list &lt;渠道ID&gt;</code> 查看探针；<code>probe show &lt;渠道ID&gt; &lt;模型&gt;</code> 查看单个模型。</p>
+      <p><code>probe set &lt;渠道ID&gt; &lt;模型&gt; &lt;JSON&gt;</code> 保存配置。建议先查看原配置，JSON 用单引号包裹，例如 <code>'{"enabled":false}'</code> 是停用草稿。</p>
+      <p><code>probe run &lt;渠道ID&gt; &lt;模型&gt; --confirm</code> 立即复测已启用的探针，会请求上游，可能收费。</p>
+      <p class="mono" style="white-space:pre-wrap;word-break:break-all">curl -X POST ${esc(location.origin)}/api/cli -H "Authorization: Bearer &lt;管理令牌&gt;" -H "Content-Type: application/json" -d '{"command":"status"}'</p>
+    </details>
+    <p class="muted">↑ / ↓ 翻阅本页历史，<code>clear</code> 清屏并清除历史。含密钥或探针配置的写入命令不回显参数、不进历史。网页执行 <code>token key &lt;id&gt;</code> 只复制到剪贴板；curl 会返回明文。</p>
     <div class="term">
-      <div class="term-out" id="termOut"><div class="term-hint">输入 help 查看可用命令。</div></div>
-      <div class="term-in"><span class="ps">oneapi&gt;&nbsp;</span><input id="termIn" autocomplete="off" spellcheck="false"></div>
+      <div class="term-out" id="termOut" role="log" aria-live="polite"><div class="term-hint">输入 help 查看可用命令。</div></div>
+      <div class="term-in"><span class="ps">oneapi&gt;&nbsp;</span><input id="termIn" aria-label="网关命令" autocomplete="off" autocapitalize="off" spellcheck="false"></div>
     </div>
   </div>`));
 
@@ -2197,24 +2375,49 @@ async function pageTerminal(view) {
   };
 
   const run = async (line) => {
-    append(`oneapi> ${line}`);
-    if (line === 'clear') { out.replaceChildren(); return; } // 本地清屏，不发给后端
+    histPos = -1;
+    if (line === 'clear') { hist.length = 0; out.replaceChildren(); return; }
+    const privateOp = terminalPrivacy(line);
+    if (!privateOp) hist.push(line);
+    append(`oneapi> ${privateOp ? privateOp + ' [参数已隐藏]' : line}`);
+    // 与令牌页共用唯一的明文出口；不让 /cli 的完整密钥落入输出区。
+    if (privateOp === 'token key') {
+      const id = /^token\s+key\s+([1-9]\d*)$/.exec(line.replace(/["']/g, ''))?.[1];
+      if (!id || !Number.isSafeInteger(Number(id))) { append('用法：token key <正整数 ID>', 'term-err'); return; }
+      const copied = await copyTokenKey(Number(id), null, () => {});
+      append(copied ? '已复制密钥到剪贴板，明文不显示。' : '复制失败，请检查令牌 ID、浏览器剪贴板权限和窗口焦点。', copied ? 'term-hint' : 'term-err');
+      return;
+    }
     try {
       const r = await api('/cli', { method: 'POST', body: { command: line } });
-      append(r?.output ?? '', r?.ok === false ? 'term-err' : '');
+      if (typeof r?.ok !== 'boolean' || typeof r.output !== 'string') {
+        append('命令接口返回格式异常，请刷新页面后重试。', 'term-err');
+        return;
+      }
+      // 校验错误、上游响应及网络异常可能包含原始输入，敏感命令不直接输出服务端文本。
+      if (privateOp) {
+        const id = /^渠道 #(\d+)/.exec(r.output)?.[1];
+        append(r.ok ? `操作成功${id ? ' · 渠道 #' + id : ''}。` : '命令失败：参数和错误详情已隐藏。请检查配置并查看对应命令帮助。', r.ok ? '' : 'term-err');
+      } else {
+        const text = r.output.replace(/\b(?:sk-|re_)[\w-]{8,}|\bBearer\s+[^\s"'<>]+/gi, '[密钥已隐藏]');
+        append(text || (r.ok ? '执行成功。' : '命令失败，未返回错误详情。'), r.ok ? '' : 'term-err');
+      }
     } catch (e) {
-      append(e.message || String(e), 'term-err'); // 网络/401 等异常也进输出区
+      append(privateOp ? '请求失败：敏感命令的错误详情已隐藏，请检查网络和管理权限。' : (e?.message || String(e)), 'term-err');
     }
   };
 
+  view.querySelectorAll('[data-term-help]').forEach((button) => {
+    button.onclick = () => { input.focus(); return run(button.dataset.termHelp); };
+  });
   input.onkeydown = (e) => {
+    if (e.isComposing) return;
     if (e.key === 'Enter') {
+      e.preventDefault();
       const line = input.value.trim();
       input.value = '';
-      histPos = -1;
       if (!line) return;
-      hist.push(line);
-      run(line);
+      return run(line);
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
       if (!hist.length) return;

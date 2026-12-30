@@ -8,7 +8,11 @@
   },
   "scripts": {
     "start": "node server.mjs",
-    "test": "node --test server.test.mjs"
+    "build": "node build.mjs",
+    "test": "npm run build && node --test server.test.mjs worker.test.mjs",
+    "upload": "npm run build && node upload.mjs",
+    "smoke": "npm run build && node smoke.mjs",
+    "deploy": "npm run build && wrangler deploy --config dist/wrangler.jsonc"
   },
   "dependencies": {
     "fzstd": "0.1.1",

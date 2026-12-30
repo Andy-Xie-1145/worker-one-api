@@ -13,7 +13,9 @@ import { buildProbeRequest } from '../lib/channel-probe';
 import { captureOf, captureUpstream } from '../lib/capture';
 import { channelDeclaredDecisionOnly } from '../lib/capability';
 import { MODEL_PROBE_MODEL_NAME_LIMIT, modelProbeTargetSignature, parseModelProbeConfig, supportsModelProbe } from '../lib/model-probe-config';
-import { modelProbeRuntimeReady } from '../lib/model-probe-runtime';
+import { modelProbeRuntimeReady, probeIssues, mailIssues, webhookIssues } from '../lib/model-probe-runtime';
+import { runManualProbe } from '../lib/model-probe-scheduler';
+import { sampleModelFingerprint } from '../lib/model-probe-sample';
 import type { ProbeResult } from '../lib/model-probe-policy';
 import { listUpstreamModels } from '../lib/upstream-models';
 import { loadModelBilling, ACTUAL_MODEL } from '../lib/model-billing';
@@ -24,6 +26,7 @@ import { listCooling, deriveState, overallState, percentiles, engineOf } from '.
 import { clearChannelDenied403 } from '../lib/deny403';
 import { ADAPTORS, OPENAI_COMPATIBLE_PRESETS } from '../relay';
 import { PRICE_TABLE, DEFAULT_PRICE, ALIAS_PREFIXES, QUOTA_PER_USD, quotaToUSD, validatePriceOverrides, type Price, type PriceSpec } from '../lib/pricing';
+import { simulateTokenRoute } from './relay';
 import { runCli } from '../lib/cli';
 import { SPA_BUILD } from '../lib/version';
 import type { AdaptorContext } from '../relay/adaptor';
@@ -355,6 +358,35 @@ api.get('/tokens/:id/key', requireAdmin, async (c) => {
   return c.json(ok({ id, name: token.name, key: await revealTokenKey(c.env, token) }));
 });
 
+api.post('/tokens/:id/test', requireAdmin, bodyLimit({ maxSize: 4096, onError: (c) => c.json(fail('测试参数过长'), 413) }), async (c) => {
+  const id = Number(c.req.param('id'));
+  if (!Number.isSafeInteger(id) || id < 1) return c.json(fail('令牌 ID 无效'), 400);
+  const input = await c.req.json<{ model?: unknown; mode?: unknown; service_tier?: unknown; live?: unknown; confirm_image_generation?: unknown }>().catch(() => null);
+  const model = typeof input?.model === 'string' ? input.model.trim() : '';
+  const mode = input?.mode ?? 'chat';
+  const tier = input?.service_tier;
+  if (!model || model.length > 256) return c.json(fail('请输入有效的模型名'), 400);
+  if (mode !== 'chat' && mode !== 'images' && mode !== 'decisions') return c.json(fail('测试接口无效'), 400);
+  if (tier !== undefined && (mode !== 'chat' || typeof tier !== 'string' || tier.length > 64)) return c.json(fail('服务档位无效'), 400);
+  const token = await c.env.DB.prepare('SELECT * FROM tokens WHERE id = ?').bind(id).first<TokenRow>();
+  if (!token) return c.json(fail('令牌不存在'), 404);
+  const simulated = await simulateTokenRoute(c, token, model, mode, tier?.trim());
+  const result = await simulated.json() as { channel_id?: number; matched_model?: string; error?: { message?: string; type?: string; code?: string } };
+  if (simulated.ok && input?.live === true) {
+    const channel = await c.env.DB.prepare('SELECT * FROM channels WHERE id = ?').bind(result.channel_id).first<ChannelRow>();
+    if (!channel || !result.matched_model) return c.json(fail('渠道已变更，请重试'), 409);
+    const response = await testChannel(c, channel, result.matched_model, input.confirm_image_generation === true);
+    const tested = await response.json() as { success: boolean; message: string; data?: { elapsed_ms: number; image?: unknown } };
+    return c.json(ok({ ...result, allowed: true, passed: tested.success, elapsed_ms: tested.data?.elapsed_ms,
+      image: tested.data?.image, reason: tested.success ? undefined : tested.message }), 200, { 'Cache-Control': 'no-store' });
+  }
+  const data = simulated.ok ? { allowed: true, ...result } : {
+    allowed: false, status: simulated.status, reason: result.error?.message ?? '模拟请求被拒绝',
+    code: result.error?.code ?? result.error?.type,
+  };
+  return c.json(ok(data), 200, { 'Cache-Control': 'no-store' });
+});
+
 api.put('/tokens/:id', requireAdmin, async (c) => {
   const id = Number(c.req.param('id'));
   const token = await c.env.DB.prepare('SELECT * FROM tokens WHERE id = ?').bind(id).first<TokenRow>();
@@ -510,10 +542,10 @@ api.get('/channels/:id/model-probes', requireAdmin, async (c) => {
   const [options, decisionOnly, saved] = await Promise.all([
     getOptions(env),
     channelDeclaredDecisionOnly(env),
-    env.DB.prepare(`SELECT model, config_json, target_signature, last_result_json, next_run_at, mail_state
+    env.DB.prepare(`SELECT model, config_json, target_signature, last_result_json, next_run_at, mail_state, blocked_until
       FROM model_probes WHERE channel_id = ?`).bind(id).all<{
         model: string; config_json: string; target_signature: string; last_result_json: string | null;
-        next_run_at: number; mail_state: string | null;
+        next_run_at: number; mail_state: string | null; blocked_until: number;
       }>(),
   ]);
   const probes = new Map((saved.results ?? []).map((row) => [row.model, row]));
@@ -532,11 +564,15 @@ api.get('/channels/:id/model-probes', requireAdmin, async (c) => {
         supported,
         config,
         last_result: currentEvidence ? publicProbeResult(currentEvidence.last_result_json) : null,
+        blocked_until: currentEvidence?.blocked_until ?? 0,
         next_run_at: supported && channel.status === ChannelStatusEnabled && config?.enabled && row?.next_run_at ? row.next_run_at : null,
         mail_state: mail === 'pending' || mail === 'sent' || mail === 'expired' ? mail : null,
       };
     })),
     runtime_ready: modelProbeRuntimeReady(env),
+    runtime_issues: probeIssues(env),
+    mail_issues: mailIssues(env),
+    webhook_issues: webhookIssues(env),
   }), 200, { 'Cache-Control': 'no-store' });
 });
 
@@ -576,6 +612,22 @@ function publicProbeResult(raw: string | null): ProbeResult | null {
   return out;
 }
 
+api.post('/channels/:id/model-probes/run', requireAdmin, bodyLimit({
+  maxSize: 4096, onError: (c) => c.json(fail('参数过长'), 413),
+}), async (c) => {
+  const id = Number(c.req.param('id'));
+  const body = await c.req.json<{ model?: unknown; confirm?: unknown }>().catch(() => null);
+  if (!Number.isSafeInteger(id) || id < 1 || typeof body?.model !== 'string' || !body.model.trim() ||
+      body.model.length > MODEL_PROBE_MODEL_NAME_LIMIT || body.confirm !== true) return c.json(fail('请选择模型并确认上游费用'), 400);
+  if (!modelProbeRuntimeReady(c.env)) return c.json(fail(probeIssues(c.env).join('、')), 503);
+  try {
+    await runManualProbe(c.env, sampleModelFingerprint, id, body.model);
+    return c.json(ok(null, '复测完成'), 200, { 'Cache-Control': 'no-store' });
+  } catch {
+    return c.json(fail('复测未完成，请检查模型是否已启用、是否正在运行或距上次检测未满 60 秒。'), 409);
+  }
+});
+
 api.put('/channels/:id/model-probes', requireAdmin, bodyLimit({
   maxSize: 64 * 1024,
   onError: (c) => c.json(fail('探针配置超过大小限制'), 413),
@@ -614,6 +666,7 @@ api.put('/channels/:id/model-probes', requireAdmin, bodyLimit({
         ELSE MAX(model_probes.next_run_at, model_probes.last_started_at + ?)
       END,
       run_token = NULL,
+      blocked_until = 0,
       last_result_json = NULL,
       failure_streak = 0,
       evidence_version = NULL,
@@ -733,7 +786,12 @@ api.post('/channels/:id/test', requireAdmin, async (c) => {
   if ('error' in picked) return c.json(fail(picked.error), 400);
   const model = picked.model;
 
-  const probeRes = buildProbeRequest(channel, model, body?.confirm_image_generation === true);
+  return testChannel(c, channel, model, body?.confirm_image_generation === true);
+});
+
+async function testChannel(c: import('hono').Context<{ Bindings: Env; Variables: Vars }>, channel: ChannelRow, model: string, confirmed: boolean) {
+  const id = channel.id;
+  const probeRes = buildProbeRequest(channel, model, confirmed);
   if (!probeRes.ok) return c.json(fail(probeRes.error), 200);
   const probe = probeRes.probe;
   const kindLabel = probe.label;
@@ -810,7 +868,7 @@ api.post('/channels/:id/test', requireAdmin, async (c) => {
     if (probe.kind === 'images') return imageFailure(`${imageTestException(e)}\n\n再次测试前请先确认上游是否已生成或计费。`);
     return c.json(fail(`测试失败（${kindLabel} ${probe.url}）：${e?.message ?? e}`), 200);
   }
-});
+}
 
 /**
  * 用渠道的 key 请求上游 /models 拉取模型列表（渠道表单的「从上游拉取」按钮）。
@@ -1186,11 +1244,32 @@ api.get('/diagnostics/d1-batch', requireAdmin, async (c) => {
  * 命令语言见 lib/cli.ts 的 help；SPA 终端页和终端里的 curl 走同一套解析。
  * 失败的命令也返回 success:true（output 里带错误），HTTP 层只对请求本身出错报错。
  */
-api.post('/cli', requireAdmin, async (c) => {
+api.post('/cli', async (c, next) => {
+  c.header('Cache-Control', 'no-store');
+  await next();
+}, requireAdmin, async (c) => {
   const body = await c.req.json<{ command?: string }>().catch(() => null);
   const command = String(body?.command ?? '').trim();
   if (!command) return c.json(fail('command 必填'), 400);
-  const result = await runCli(c.env, command);
+  // 只分派给指定的管理路由；不回源自身，也不把 CLI 请求的其它头、查询串或正文带过去。
+  const result = await runCli(c.env, command, async (path: string, method: 'GET' | 'POST' | 'PUT', input?: unknown) => {
+    const allowed = (method === 'POST' && /^\/(?:tokens|channels)\/[1-9]\d*\/test$/.test(path))
+      || ((method === 'GET' || method === 'PUT') && /^\/channels\/[1-9]\d*\/model-probes$/.test(path))
+      || (method === 'POST' && /^\/channels\/[1-9]\d*\/model-probes\/run$/.test(path));
+    if (!allowed) return c.json(fail('不支持的命令行操作'), 403);
+
+    const raw = c.req.raw;
+    const request = new Request(new URL(path, raw.url), {
+      method, signal: raw.signal, cf: raw.cf,
+      headers: { Authorization: c.req.header('Authorization') ?? '', 'Content-Type': 'application/json' },
+      body: method === 'GET' ? undefined : JSON.stringify(input ?? {}),
+    });
+    // Node 的 Request 忽略 cf，测试环境仍需按原请求的机房模拟选路。
+    if (raw.cf && !request.cf) Object.defineProperty(request, 'cf', { value: raw.cf });
+    let ctx: typeof c.executionCtx | undefined;
+    try { ctx = c.executionCtx; } catch { /* Hono 的本地 request 可以不传 executionCtx。 */ }
+    return api.request(request, undefined, c.env, ctx);
+  });
   return c.json(ok({ output: result.output, ok: result.ok }));
 });
 

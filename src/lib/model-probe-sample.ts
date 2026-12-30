@@ -51,8 +51,9 @@ function boundedString(value: unknown, max: number): value is string {
 }
 
 /** Read a bounded body, including a chunked body without Content-Length, under the fetch signal. */
-async function postJson(url: string, headers: HeadersInit, body: string, signal: AbortSignal, maxBytes: number): Promise<unknown> {
-  const response = await fetch(url, { method: 'POST', body, headers, redirect: 'error', signal });
+async function postJson(url: string, headers: HeadersInit, body: string, signal: AbortSignal, maxBytes: number, service?: Fetcher): Promise<unknown> {
+  const init: RequestInit = { method: 'POST', body, headers, redirect: 'error', signal };
+  const response = await (service ? service.fetch(url, init) : fetch(url, init));
   const type = response.headers.get('content-type') ?? '';
   if (!response.ok || response.redirected || !/^application\/json(?:\s*;|\s*$)/i.test(type)
       || Number(response.headers.get('content-length') ?? 0) > maxBytes || !response.body) {
@@ -220,23 +221,23 @@ function parseAnalysis(raw: unknown): FingerprintAnalysis | null {
 
 /** One strict 3-reply round. No relay, client input, billing, retries, fallback or sample logs. */
 export async function sampleModelFingerprint(env: Env, channel: ChannelRow, model: string): Promise<FingerprintAnalysis | null> {
-  const base = validateScorerUrl(env.LMFPD_SCORER_URL);
-  const token = env.LMFPD_SCORER_TOKEN;
-  if (!base || typeof token !== 'string' || !/^[!-~]{1,512}$/.test(token)
+  const base = env.LMFPD_SCORER ? new URL('https://scorer.internal') : validateScorerUrl(env.LMFPD_SCORER_URL);
+  const token = env.LMFPD_SCORER_TOKEN ?? '';
+  if (!base || (!env.LMFPD_SCORER && (typeof token !== 'string' || !/^[!-~]{1,512}$/.test(token)))
       || channel.status !== ChannelStatusEnabled || !channel.key || !Object.hasOwn(NATIVE_PATH, channel.type)
       || !csv(channel.models).includes(model)) return null;
-  const scorerHeaders = { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` };
+  const scorerHeaders = { 'Content-Type': 'application/json', ...(!env.LMFPD_SCORER && { Authorization: `Bearer ${token}` }) };
   const controller = new AbortController();
   try {
-    const challenges = parseChallenges(await postJson(scorerEndpoint(base, 'challenges'), scorerHeaders, '{}', AbortSignal.timeout(SCORER_TIMEOUT_MS), MAX_SCORER_BYTES));
+    const challenges = parseChallenges(await postJson(scorerEndpoint(base, 'challenges'), scorerHeaders, '{}', AbortSignal.timeout(SCORER_TIMEOUT_MS), MAX_SCORER_BYTES, env.LMFPD_SCORER));
     if (!challenges) return null;
     // Construct/check all three destinations before sending any upstream request.
     const requests = challenges.map(c => sampleRequest(channel, model, c));
     for (const request of requests) {
       const url = new URL(request.url);
       if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.hash || url.origin === base.origin
-          || url.href.includes(token) || request.body.includes(token)
-          || Object.values(request.headers).some(value => String(value).includes(token))) return null;
+          || (token && (url.href.includes(token) || request.body.includes(token)
+          || Object.values(request.headers).some(value => String(value).includes(token))))) return null;
     }
     const signal = controller.signal;
     const timer = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
@@ -258,6 +259,6 @@ export async function sampleModelFingerprint(env: Env, channel: ChannelRow, mode
         return { text, expected_count: challenges[i].expected_count };
       }));
     } finally { clearTimeout(timer); controller.abort(); }
-    return parseAnalysis(await postJson(scorerEndpoint(base, 'score'), scorerHeaders, JSON.stringify({ outputs }), AbortSignal.timeout(SCORER_TIMEOUT_MS), MAX_SCORER_BYTES));
+    return parseAnalysis(await postJson(scorerEndpoint(base, 'score'), scorerHeaders, JSON.stringify({ outputs }), AbortSignal.timeout(SCORER_TIMEOUT_MS), MAX_SCORER_BYTES, env.LMFPD_SCORER));
   } catch { return null; }
 }

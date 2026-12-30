@@ -295,6 +295,54 @@ function statefulResponsesUpstream(opts: { output?: any[]; summaryDelta?: boolea
 
 const ask = (text: string) => ({ type: 'message', role: 'user', content: [{ type: 'input_text', text }] });
 
+const staleReasoning = () => Response.json({ error: {
+  code: 'invalid_encrypted_content', type: 'invalid_request_error',
+  message: `The encrypted content for item ${REAL_REASONING.id} could not be verified. Reason: Encrypted content item_id did not match the target item id.`,
+} }, { status: 400 });
+
+test('切换渠道：旧推理密文被拒后，整个 reasoning 项移除再试一次', async () => {
+  const { env } = setup();
+  const mock = mockUpstream((body) => body.input.some((i: any) => i.type === 'reasoning') ? staleReasoning()
+    : Response.json({ id: 'resp_new', object: 'response', status: 'completed', model: 'resp-model', output: [], usage: { input_tokens: 9, output_tokens: 3, total_tokens: 12 } }));
+  try {
+    const res = await call(env, '/v1/responses', { model: 'resp-model', input: [{ role: 'user', content: 'hi' }, REAL_REASONING] });
+    assert.equal(res.status, 200, `invalid_encrypted_content, attempts=${mock.sent.length}`);
+    assert.equal(mock.sent.length, 2);
+    assert.deepEqual(mock.sent[1].body.input, [{ role: 'user', content: 'hi' }]);
+  } finally { mock.restore(); }
+});
+
+test('流式恢复：一次移除全部历史推理，保留工具调用、消息和本轮推理设置', async () => {
+  const { env, db } = setup();
+  const reply = statefulResponsesUpstream();
+  const mock = mockUpstream((body) => body.input.some((i: any) => i.type === 'reasoning') ? staleReasoning() : reply(body));
+  try {
+    const tools = [{ type: 'function_call', call_id: 'call_x', name: 'lookup', arguments: '{}' },
+      { type: 'function_call_output', call_id: 'call_x', output: '42' }];
+    const input = [ask('hi'), REAL_REASONING, ...tools, { ...REAL_REASONING, id: 'rs_other', encrypted_content: 'other' }, REAL_MESSAGE, ask('continue')];
+    const { res, text } = await callAwaited(env, '/v1/responses', { ...FIRST_TURN, input });
+    assert.equal(res.status, 200);
+    assert.match(text, /response.completed/);
+    assert.equal(mock.sent.length, 2);
+    assert.equal(mock.sent[0].url, mock.sent[1].url);
+    assert.deepEqual(mock.sent[0].body.input, input);
+    assert.deepEqual(mock.sent[1].body, { ...mock.sent[0].body, input: input.filter((item) => item.type !== 'reasoning') });
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM logs WHERE type=2').get()!.n, 1);
+  } finally { mock.restore(); }
+});
+
+test('普通 400、无密文不补发；再次拒绝不循环', async () => {
+  for (const [reasoning, stale, attempts] of [[true, false, 1], [false, true, 1], [true, true, 2]] as const) {
+    const { env } = setup();
+    const mock = mockUpstream(() => stale ? staleReasoning() : Response.json({ error: { code: 'invalid_request_error', message: 'bad field' } }, { status: 400 }));
+    try {
+      const res = await call(env, '/v1/responses', { model: 'resp-model', input: reasoning ? [ask('hi'), REAL_REASONING] : [ask('hi')] });
+      assert.equal(res.status, 400);
+      assert.equal(mock.sent.length, attempts);
+    } finally { mock.restore(); }
+  }
+});
+
 test('客户端拿到的是上游原样的推理项（真 ID + encrypted_content），发回去上游能接着想', async () => {
   const { env } = setup();
   const mock = mockUpstream(statefulResponsesUpstream());

@@ -1,3 +1,4 @@
+import { MAX_BODY, MAX_ACTIVE, onlyKeys, validOutputs, project } from './contract.mjs';
 import { createServer } from 'node:http';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
@@ -6,26 +7,8 @@ import { loadPinnedDetector } from './detector.mjs';
 
 // Bound both on wire and after JSON parsing. No data from a request can configure a
 // detector, invoke the SDK's live detect/requestSample APIs, or select a remote endpoint.
-const MAX_BODY = 640 * 1024;  // 3 × 32 KiB text, including JSON escaping
-const MAX_TEXT = 32 * 1024;
 const BODY_TIMEOUT = 5_000;
-const MAX_ACTIVE = 8;
 const sha = value => createHash('sha256').update(value).digest();
-const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
-const onlyKeys = (value, keys) => record(value) && Object.keys(value).length === keys.length && keys.every(k => Object.hasOwn(value, k));
-
-function validOutputs(value) {
-  if (!onlyKeys(value, ['outputs']) || !Array.isArray(value.outputs) || value.outputs.length !== 3) return false;
-  const counts = new Set();
-  for (const output of value.outputs) {
-    if (!onlyKeys(output, ['text', 'expected_count']) || !Number.isInteger(output.expected_count)
-        || output.expected_count < 292 || output.expected_count > 332 || counts.has(output.expected_count)
-        || typeof output.text !== 'string' || Buffer.byteLength(output.text) > MAX_TEXT || !/[0-9]/.test(output.text)
-        || !/^[0-9\s,;.\-+\[\](){}、，；。：:]+$/u.test(output.text)) return false;
-    counts.add(output.expected_count);
-  }
-  return true;
-}
 
 class Rejected extends Error {
   constructor(status) { super('Rejected scorer request'); this.status = status; }
@@ -108,11 +91,7 @@ export function createScorerServer({ token, detector, bankVersion }) {
       const a = detector.analyze(body.outputs, { strict: true });
       // Keep the SDK calibration and exact model IDs; exclude its diagnostics, parsed samples,
       // evidence text and every field the Worker doesn't need for the comparison.
-      return json(res, 200, {
-        decision: a.decision, probability_status: a.probability_status, prediction: a.prediction,
-        results: a.results.map(({ model, probability }) => ({ model, probability })),
-        model_version: a.model_version.base_sha256, bank_version: bankVersion,
-      });
+      return json(res, 200, project(a, bankVersion));
     } catch (err) { return error(res, err instanceof Rejected ? err.status : 503); }
     finally { active--; }
   };

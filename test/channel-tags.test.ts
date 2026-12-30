@@ -8,6 +8,7 @@
  * Run: npm run test:channel-tags
  */
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { normalizeChannelTags } from '../src/lib/channel';
 
 const tests: Array<[string, () => Promise<void> | void]> = [];
@@ -52,6 +53,41 @@ test('坏 JSON 数组字符串按普通逗号串处理，不抛异常', () => {
 
 test('非字符串非数组 = 报错', () => {
   assert.equal(normalizeChannelTags(42).ok, false);
+});
+
+const html = readFileSync('public/index.html', 'utf8');
+test('后台渠道按精确标签或未打标签过滤，保留多标签和特殊名称', () => {
+  const match = new Function(html.slice(html.indexOf('function matchesChannelTag('), html.indexOf('async function pageChannels(')) + 'return matchesChannelTag;')();
+  assert.equal(match(['cn', 'premium'], 'tag:cn'), true);
+  assert.equal(match(['cn-2'], 'tag:cn'), false);
+  assert.equal(match(['none'], 'none'), false);
+  assert.equal(match(['none'], 'tag:none'), true);
+  assert.equal(match([], 'none'), true);
+  assert.equal(match([], 'all'), true);
+  assert.match(html, /picker\.value = channelTagFilter;/);
+  assert.match(html, /picker\.onchange = applyFilter;/);
+});
+
+test('令牌测试弹窗：确认生图后实测、转义结果、改模型清除旧结论', async () => {
+  const src = html.slice(html.indexOf('function openTokenTest('), html.indexOf('async function loadTokens('));
+  const nodes: any = { '#simModel': { value: 'paint', select() {} }, '#simMode': {}, '#simTier': { value: '' }, '#simTierBox': {}, '#simResult': {}, '[data-x]': {} };
+  const dlg = { querySelector: (id: string) => nodes[id] };
+  let save!: (d: typeof dlg) => Promise<boolean>;
+  const dialog = (_title: string, _body: string, fn: typeof save) => { save = fn; return dlg; };
+  const api = async (path: string, opts: any) => {
+    assert.equal(path, '/tokens/7/test');
+    assert.deepEqual(opts, { method: 'POST', body: { mode: 'images', model: 'paint', live: true, confirm_image_generation: true } });
+    return { allowed: true, passed: true, elapsed_ms: 12, model: 'paint', channel_id: 3, channel_name: '<unsafe>', estimated_quota: 100 };
+  };
+  const open = new Function('dialog', 'api', 'confirm', html.match(/const esc = [^\n]*/)?.[0] + '\n' + html.match(/const val = [^\n]*/)?.[0] + '\n' + src + 'return openTokenTest;')(dialog, api, () => true);
+  open({ id: 7, name: 'test' }, [{ type: 'openai-images', models: 'paint' }]);
+  assert.equal(nodes['#simMode'].value, 'images');
+  assert.equal(await save(dlg), false);
+  assert.match(nodes['#simResult'].innerHTML, /&lt;unsafe&gt;/);
+  nodes['#simModel'].value = 'other';
+  nodes['#simModel'].oninput();
+  assert.equal(nodes['#simMode'].value, 'chat');
+  assert.equal(nodes['#simResult'].textContent, '');
 });
 
 for (const [name, fn] of tests) {

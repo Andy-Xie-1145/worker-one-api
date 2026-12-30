@@ -124,33 +124,30 @@ export async function authenticateToken(env: Env, raw: string): Promise<TokenAut
     }
   }
   if (!token) return { error: 'Invalid API key', status: 401 };
+  return checkStoredToken(env, token, false);
+}
 
+/** 管理端模拟直接校验当前令牌行，不回写状态或创建账户。 */
+export async function checkStoredToken(env: Env, token: TokenRow, readOnly: boolean): Promise<TokenAuthResult | { error: string; status: number }> {
   if (token.status === TokenStatusExpired) return { error: 'API key expired', status: 403 };
   if (token.status === TokenStatusExhausted) return { error: 'API key quota exhausted', status: 403 };
   if (token.status !== TokenStatusEnabled) return { error: 'API key disabled', status: 403 };
 
   const now = Math.floor(Date.now() / 1000);
-  if (token.expired_time !== -1 && token.expired_time < now) {
-    await env.DB.prepare('UPDATE tokens SET status = ? WHERE id = ?').bind(TokenStatusExpired, token.id).run();
-    try {
-      await env.CACHE.delete(cacheKey);
-    } catch {
-      // KV 删除失败：条目 60 秒后自然过期，短暂读到旧状态可接受。
+  const expired = token.expired_time !== -1 && token.expired_time < now;
+  if (expired || (!token.unlimited_quota && token.remain_quota <= 0)) {
+    if (!readOnly) {
+      await env.DB.prepare('UPDATE tokens SET status = ? WHERE id = ?')
+        .bind(expired ? TokenStatusExpired : TokenStatusExhausted, token.id).run();
+      await invalidateTokenCache(env, token.key);
     }
-    return { error: 'API key expired', status: 403 };
-  }
-  if (!token.unlimited_quota && token.remain_quota <= 0) {
-    await env.DB.prepare('UPDATE tokens SET status = ? WHERE id = ?').bind(TokenStatusExhausted, token.id).run();
-    try {
-      await env.CACHE.delete(cacheKey);
-    } catch {
-      // 同上：删除失败只影响缓存新鲜度。
-    }
-    return { error: 'API key quota exhausted', status: 403 };
+    return { error: expired ? 'API key expired' : 'API key quota exhausted', status: 403 };
   }
 
-  const user = await ensureOwner(env);
-  if (user.status !== StatusEnabled) return { error: 'Account disabled', status: 403 };
+  const user = readOnly
+    ? await env.DB.prepare('SELECT * FROM users WHERE username = ?').bind(OWNER_USERNAME).first<UserRow>()
+    : await ensureOwner(env);
+  if (!user || user.status !== StatusEnabled) return { error: 'Account disabled', status: 403 };
 
   // Deliberately no balance check here. Authentication answers "who is this",
   // not "can they afford it" — the guarded debit in preConsume() is the

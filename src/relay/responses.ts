@@ -54,6 +54,18 @@ function stripReferenceOnlyItems(input: unknown): { input: unknown; removed: num
   return { input: kept, removed: input.length - kept.length };
 }
 
+/** 换渠道后历史密文可能不再可用。丢掉整轮历史中的推理项，不拆散 ID 和密文。 */
+export function withoutRejectedReasoning(body: string, failure: unknown): string | undefined {
+  const error = (failure as any)?.error ?? failure;
+  const code = error?.code ?? error?.type;
+  if (code !== 'invalid_encrypted_content' && !/encrypted content item_id did not match the target item id/i.test(String(error?.message ?? ''))) return;
+  const request = JSON.parse(body);
+  if (!Array.isArray(request.input) || !request.input.some((item: any) => item?.type === 'reasoning' && item.encrypted_content)) return;
+  const input = request.input.filter((item: any) => item?.type !== 'reasoning');
+  if (!input.length) return;
+  return JSON.stringify({ ...request, input });
+}
+
 export const openaiResponsesAdaptor: Adaptor = {
   name: 'openai-responses',
   label: 'OpenAI Responses',

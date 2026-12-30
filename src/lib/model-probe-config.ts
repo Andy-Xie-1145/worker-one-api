@@ -47,14 +47,18 @@ export async function modelProbeTargetSignature(channel: ChannelRow, model: stri
 }
 
 const INTERVAL_HOURS = [2, 4, 6, 12, 24] as const;
+const PROBE_ACTIONS = ['email', 'webhook', 'degrade'] as const;
+export type ProbeAction = typeof PROBE_ACTIONS[number];
 const CONFIG_FIELDS = new Set([
   'enabled', 'expected_model', 'fallback_models', 'direct_min', 'fallback_min', 'concentration_min',
-  'concentration_max_models', 'interval_hours',
+  'concentration_max_models', 'interval_hours', 'actions', 'mail_to',
 ]);
 export const MODEL_PROBE_MODEL_NAME_LIMIT = 256;
 
 export interface ProbeConfig {
   enabled: boolean;
+  actions: ProbeAction[];
+  mail_to?: string;
   expected_model: string;
   fallback_models: string[];
   direct_min: number | null;
@@ -70,6 +74,11 @@ function modelName(value: unknown): string | null {
   return /[\u0000-\u001f\u007f]/.test(name) ? null : name;
 }
 
+/** One bare mailbox, not a display name, header value, or address list. */
+export function probeMailbox(value: string): boolean {
+  return value.length <= 254 && /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i.test(value);
+}
+
 /** Disabled drafts can omit calibration fields; no score thresholds are inferred. */
 export function parseModelProbeConfig(input: unknown): { ok: true; config: ProbeConfig } | { ok: false; error: string } {
   const fail = (error: string) => ({ ok: false as const, error });
@@ -78,6 +87,15 @@ export function parseModelProbeConfig(input: unknown): { ok: true; config: Probe
   if (Object.keys(fields).some((field) => !CONFIG_FIELDS.has(field))) return fail('config 包含未知字段');
   const enabled = fields.enabled;
   if (typeof enabled !== 'boolean') return fail('enabled 必须是布尔值');
+
+  // Old rows have no actions. Loading them must never opt a model into a routing change.
+  const actions = fields.actions === undefined ? [] : fields.actions;
+  if (!Array.isArray(actions) || actions.length > PROBE_ACTIONS.length ||
+      actions.some((action) => !PROBE_ACTIONS.includes(action)) || new Set(actions).size !== actions.length) {
+    return fail('actions 仅支持 email、webhook、degrade，不能重复');
+  }
+  const mailTo = fields.mail_to === undefined ? '' : typeof fields.mail_to === 'string' ? fields.mail_to.trim() : null;
+  if (mailTo === null || (mailTo !== '' && !probeMailbox(mailTo))) return fail('收件地址必须是一个有效的邮箱');
 
   const expected = fields.expected_model === undefined ? '' : modelName(fields.expected_model);
   if (expected === null || (enabled && !expected)) return fail('expected_model 必须是有效的首要预期模型名');
@@ -120,7 +138,9 @@ export function parseModelProbeConfig(input: unknown): { ok: true; config: Probe
   return {
     ok: true,
     config: {
-      enabled, expected_model: expected, fallback_models: [...fallbacks].sort(), ...ratios,
+      enabled, actions: PROBE_ACTIONS.filter((action) => actions.includes(action)),
+      ...(mailTo ? { mail_to: mailTo } : {}),
+      expected_model: expected, fallback_models: [...fallbacks].sort(), ...ratios,
       concentration_max_models: maximum, interval_hours: interval,
     },
   };

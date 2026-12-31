@@ -3,8 +3,7 @@
  *
  * 这条路的风险不在「能不能把请求发出去」，而在两件安静的事：
  *
- *   1. **分诊**。Jev 只接受 Decisions API。它一旦出现在 /v1/models 里，任何按那份
- *      列表选模型的客户端都会把它发去 chat/completions，拿回一个来自上游的 404。
+ *   1. **分诊**。Jev 在统一目录可见，但只接受 Decisions API；走 chat/completions 要明确拒绝。
  *   2. **计价**。Jev 是 $0.042/1M 输入、输出免费。价格表里没有它就掉进 DEFAULT_PRICE
  *      （$1/$3）——输入贵 24 倍，输出更是凭空多收一笔，而且不会报任何错。
  *
@@ -298,19 +297,12 @@ test('令牌模型白名单不含 Jev 时 403', async () => {
   assert.equal(w.credits.length, 0);
 });
 
-test('decision-only 模型不出现在 /v1/models 里', async () => {
+test('decision-only 和普通模型一同出现在 /v1/models', async () => {
   const w = makeWorld();
   w.abilities.push({ group: 'default', model: 'glm-5.2', channel_id: 6, priority: 0, weight: 1 });
   const res = await call(w, '/v1/models', null, { method: 'GET' });
   const ids = (await res.json<any>()).data.map((m: any) => m.id);
-  assert.deepEqual(ids, ['glm-5.2'], `Jev 不该出现在常规列表里，实际 ${ids.join(',')}`);
-});
-
-test('显式问 ?capability=decisions 才拿得到 Jev', async () => {
-  const w = makeWorld();
-  w.abilities.push({ group: 'default', model: 'glm-5.2', channel_id: 6, priority: 0, weight: 1 });
-  const res = await call(w, '/v1/models?capability=decisions', null, { method: 'GET' });
-  assert.deepEqual((await res.json<any>()).data.map((m: any) => m.id), [JEV]);
+  assert.deepEqual(ids, ['glm-5.2', JEV].sort());
 });
 
 test('Jev 走 chat/completions 被明确拒绝，并指向 /v1/decisions', async () => {
@@ -582,11 +574,8 @@ test('decisions 类型：模型自动是决策模型（无需声明），chat �
   assert.equal(chatRes.status, 400);
   assert.match((await chatRes.json<any>()).error.message, /only supports the decisions API/);
 
-  // /v1/models 默认藏起，?capability=decisions 显式可查
   const list = await ((await call(w, '/v1/models', {}, { method: 'GET' })).json as any)();
-  assert.ok(!list.data.some((m: any) => m.id === DMODEL), '默认列表不出现');
-  const decList = await ((await call(w, '/v1/models?capability=decisions', {}, { method: 'GET' })).json as any)();
-  assert.ok(decList.data.some((m: any) => m.id === DMODEL), '决策列表可见');
+  assert.ok(list.data.some((m: any) => m.id === DMODEL), '标准目录可见');
 
   // 决策门：出站打 https://dec.example.com/v1/decisions（OpenAI 方言默认路径）；
   // 客户端也说 OpenAI 方言（input）→ 不翻译透传

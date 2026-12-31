@@ -55,13 +55,15 @@ function fixture() {
     },
     ASSETS: { fetch: async () => new Response('not found', { status: 404 }) },
   };
-  async function call(body: unknown = request, auth = true, endpoint = path, method = 'POST') {
+  async function call(body: unknown = request, auth = true, endpoint = path, method = 'POST', extraHeaders: Record<string, string> = {}) {
     const tasks: Promise<unknown>[] = [];
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    const headers: Record<string, string> = { ...(body instanceof FormData ? {} : { 'Content-Type': 'application/json' }), ...extraHeaders };
     if (auth) headers.Authorization = `Bearer sk-${key}`;
-    const response = await worker.fetch(new Request('https://gateway.test' + endpoint, {
-      method, headers, body: method === 'GET' ? undefined : JSON.stringify(body),
-    }), env as never, { waitUntil: (task: Promise<unknown>) => { tasks.push(task); } } as never);
+    const req = new Request('https://gateway.test' + endpoint, {
+      method, headers, body: method === 'GET' ? undefined : body instanceof FormData || body instanceof ReadableStream ? body : JSON.stringify(body),
+      ...(body instanceof ReadableStream ? { duplex: 'half' } : {}),
+    });
+    const response = await worker.fetch(req, env as never, { waitUntil: (task: Promise<unknown>) => { tasks.push(task); } } as never);
     // Consume SSE before waiting for all deferred settlement spawned at stream end.
     const copy = response.headers.get('content-type')?.includes('text/event-stream')
       ? new Response(await response.text(), { headers: response.headers, status: response.status }) : response;
@@ -69,7 +71,7 @@ function fixture() {
     return copy;
   }
   const balance = () => db.prepare('SELECT remain_quota FROM tokens WHERE user_id = 1').get()?.remain_quota;
-  return { db, call, balance };
+  return { db, call, balance, cache };
 }
 
 test('生图入口使用映射后的模型调用 OpenAI Images，原样返回图片', async (t) => {
@@ -140,7 +142,7 @@ test('全局按张价可启用生图；渠道按请求价覆盖旧按张价且�
     reserved.push(balance());
     return Response.json({ data: [{ url: 'https://images.test/one.png' }] });
   });
-  const catalogue = await call({}, true, '/v1/models?capability=images', 'GET');
+  const catalogue = await call({}, true, '/v1/models', 'GET');
   assert.deepEqual((await catalogue.json()).data.map((m: any) => m.id), ['image-alias']);
   assert.equal((await call()).status, 200);
   assert.equal(balance(), 975_000);
@@ -231,9 +233,7 @@ test('Images 是独立平级类型：元数据、目录和常规测试无生图�
   const probe = buildProbeRequest(db.prepare('SELECT * FROM channels WHERE id=1').get() as any, 'gpt-image-2');
   assert.equal(probe.ok, false);
   const normal = await call({}, true, '/v1/models', 'GET');
-  assert.deepEqual((await normal.json()).data, []);
-  const images = await call({}, true, '/v1/models?capability=images', 'GET');
-  assert.deepEqual((await images.json()).data.map((m: any) => m.id), ['image-alias']);
+  assert.deepEqual((await normal.json()).data.map((m: any) => m.id), ['image-alias']);
   const chat = await call({ model: 'image-alias', messages: [{ role: 'user', content: 'hi' }] }, true, '/v1/chat/completions');
   assert.equal(chat.status, 503);
   db.exec(`UPDATE channels SET type='openai'`);
@@ -241,13 +241,115 @@ test('Images 是独立平级类型：元数据、目录和常规测试无生图�
   assert.equal(fetch.mock.callCount(), 0);
 });
 
-test('Images 模型目录遵守价格与令牌渠道限制', async (t) => {
+test('统一目录遵守令牌渠道限制，但不因缺少价格而隐藏生图模型', async (t) => {
+  const denied = fixture(); t.after(() => denied.db.close());
+  const unpriced = fixture(); t.after(() => unpriced.db.close());
+  const fetch = t.mock.method(globalThis, 'fetch', async () => { throw new Error('Unexpected upstream'); });
+  denied.db.exec(`UPDATE tokens SET channel_acl='{"mode":"whitelist","channels":[99]}'`);
+  const blockedList = await denied.call({}, true, '/v1/models', 'GET');
+  assert.deepEqual((await blockedList.json()).data, []);
+  unpriced.db.exec(`UPDATE channels SET config=''`);
+  const unpricedList = await unpriced.call({}, true, '/v1/models', 'GET');
+  assert.deepEqual((await unpricedList.json()).data.map((m: any) => m.id), ['image-alias']);
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
+const edits = '/v1/images/edits';
+function editForm() {
+  const form = new FormData();
+  form.set('model', 'image-alias');
+  form.set('prompt', 'keep the shape');
+  form.set('n', '2');
+  form.append('image[]', new Blob([Uint8Array.of(0, 1, 250)], { type: 'image/png' }), 'first.png');
+  form.append('image[]', new Blob([Uint8Array.of(2, 3, 251)], { type: 'image/webp' }), 'second.webp');
+  form.set('mask', new Blob([Uint8Array.of(0, 2, 255)], { type: 'image/png' }), 'mask.png');
+  form.set('quality', 'high');
+  return form;
+}
+
+test('图片编辑重新编码表单，重试保留文件字节和顺序，按实际交付结算', async (t) => {
+  const { db, call, balance, cache } = fixture(); t.after(() => db.close());
+  cache.delete('capture:pause');
+  db.exec(`UPDATE channels SET config=json_set(config,'$.extra_headers',json('{"content-type":"application/json","Content-Length":"1"}')) WHERE id=1;
+    INSERT INTO channels (id, type, key, name, status, priority, base_url, models, model_mapping, config) VALUES
+    (2, 'openai-images', 'fallback-key', 'Fallback', 1, 5, 'https://fallback.test', 'image-alias', '{"image-alias":"fallback-image"}', '{"image_generation_prices":{"fallback-image":0.06}}');
+    INSERT INTO abilities (model, channel_id, enabled, priority, weight) VALUES ('image-alias', 2, 1, 5, 1);`);
+  const attempts: unknown[] = [];
+  const output = { created: 1, data: [{ b64_json: png, encrypted_edit_state: 'state-from-upstream' }] };
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    const req = new Request(url, init);
+    assert.equal(init.redirect, 'manual');
+    assert.match(req.headers.get('content-type')!, /^multipart\/form-data; boundary=/);
+    assert.equal(req.headers.get('content-length'), null);
+    const form = await req.formData();
+    const files = await Promise.all([...form.getAll('image[]'), form.get('mask')].map(async part => {
+      assert.ok(part instanceof File);
+      return [part.name, part.type, [...new Uint8Array(await part.arrayBuffer())]];
+    }));
+    assert.deepEqual(files, [['first.png','image/png',[0,1,250]], ['second.webp','image/webp',[2,3,251]], ['mask.png','image/png',[0,2,255]]]);
+    assert.deepEqual([form.get('prompt'), form.get('n'), form.get('quality')], ['keep the shape', '2', 'high']);
+    attempts.push([url, req.headers.get('Authorization'), form.get('model'), balance()]);
+    return attempts.length === 1 ? Response.json({ error: { message: 'Unavailable' } }, { status: 502 })
+      : Response.json(output, { headers: { 'x-request-id': 'req-edit' } });
+  });
+  const form = editForm();
+  const res = await call(form, true, edits);
+  assert.equal(res.status, 200, await res.clone().text());
+  assert.equal(res.headers.get('x-request-id'), 'req-edit');
+  assert.deepEqual(await res.json(), output);
+  assert.deepEqual(attempts, [
+    ['https://images.test/v1/images/edits', 'Bearer upstream-key', 'gpt-image-2', 960_000],
+    ['https://fallback.test/v1/images/edits', 'Bearer fallback-key', 'fallback-image', 940_000],
+  ]);
+  assert.equal(balance(), 970_000);
+  assert.equal(form.get('model'), 'image-alias');
+});
+
+test('图片编辑 JSON 引用交由上游处理，不从网关下载；单文件字段也可透传', async (t) => {
   const { db, call } = fixture(); t.after(() => db.close());
-  t.mock.method(globalThis, 'fetch', async () => { throw new Error('Unexpected upstream'); });
-  db.exec(`UPDATE tokens SET channel_acl='{"mode":"whitelist","channels":[99]}'`);
-  let res = await call({}, true, '/v1/models?capability=images', 'GET');
-  assert.deepEqual((await res.json()).data, []);
-  db.exec(`UPDATE tokens SET channel_acl=''; UPDATE channels SET config=''`);
-  res = await call({}, true, '/v1/models?capability=images', 'GET');
-  assert.deepEqual((await res.json()).data, []);
+  const reference = { model: 'image-alias', prompt: 'keep the shape', images: [{ image_url: 'https://input.test/image.png' }, { file_id: 'file-example' }], mask: { image_url: 'https://input.test/mask.png' }, output_format: 'webp' };
+  const previous = { model: 'image-alias', prompt: 'continue', previous_request_id: 'req-edit' };
+  const seen: unknown[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    assert.equal(url, 'https://images.test/v1/images/edits');
+    const req = new Request(url, init);
+    if (req.headers.get('content-type')?.startsWith('multipart/form-data')) {
+      const form = await req.formData();
+      const part = form.get('image');
+      assert.ok(part instanceof File);
+      seen.push([form.get('model'), part.name]);
+    } else seen.push(await req.json());
+    return Response.json({ data: [{ url: 'https://output.test/edit.webp' }] });
+  });
+  const single = editForm();
+  single.delete('image[]');
+  single.append('image', new Blob(['foo'], { type: 'image/png' }), 'single.png');
+  for (const body of [reference, previous, single]) assert.equal((await call(body, true, edits)).status, 200);
+  assert.deepEqual(seen, [{ ...reference, model: 'gpt-image-2' }, { ...previous, model: 'gpt-image-2' }, ['gpt-image-2', 'single.png']]);
+});
+
+test('图片编辑拒绝未鉴权、无效上传、流式和超限请求，权限不变', async (t) => {
+  const { db, call, balance } = fixture(); t.after(() => db.close());
+  const fetch = t.mock.method(globalThis, 'fetch', async () => { throw new Error('Unexpected upstream'); });
+  assert.equal((await call(editForm(), false, edits)).status, 401);
+  assert.equal((await call({}, true, edits, 'POST', { 'Content-Type': 'text/plain' })).status, 415);
+  assert.equal((await call({}, true, edits, 'POST', { 'Content-Type': 'multipart/form-data' })).status, 400);
+  assert.equal((await call(editForm(), true, edits, 'POST', { 'Content-Length': String(33 * 1024 * 1024) })).status, 413);
+  let chunks = 0;
+  const block = new Uint8Array(1024 * 1024);
+  const large = new ReadableStream({ pull(c) { if (chunks++ === 33) c.close(); else c.enqueue(block); } });
+  assert.equal((await call(large, true, edits)).status, 413);
+  const n = editForm(); n.set('n', '11');
+  const stream = editForm(); stream.set('stream', 'true');
+  const noFile = editForm(); noFile.delete('image[]'); noFile.set('image', 'not-a-file');
+  const duplicate = editForm(); duplicate.append('model', 'other-model');
+  for (const body of [n, stream, noFile, duplicate, { model: 'image-alias', prompt: 'edit' }]) {
+    assert.equal((await call(body, true, edits)).status, 400);
+  }
+  // Use a fresh token cache after changing test fixtures behind the API.
+  const blocked = fixture(); t.after(() => blocked.db.close());
+  blocked.db.exec(`UPDATE tokens SET channel_acl='{"mode":"whitelist","channels":[99]}'`);
+  assert.equal((await blocked.call(editForm(), true, edits)).status, 403);
+  assert.equal(balance(), 1_000_000);
+  assert.equal(fetch.mock.callCount(), 0);
 });

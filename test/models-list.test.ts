@@ -3,8 +3,8 @@
  *
  * 列表和中继准入必须是同一套规则，否则下拉里能选、一发请求就 403：
  *   - 必须鉴权（sk- 令牌），未鉴权 401，OpenAI 错误形状；
- *   - 只列 enabled = 1 的 abilities；decision-only 的（Jev）默认不出现；
- *   - 令牌的 models 白名单再取交集——和 chat/completions 的 403 同一份 csv；
+ *   - 列出启用渠道上的模型，生图、决策和聊天并列；调用仍各走各的端点；
+ *   - 遵守令牌模型白名单和渠道 ACL；
  *   - 响应只有 id/object/created/owned_by，渠道的 key/base_url/name/mapping 一个字节都不出去。
  *
  * Run: npm run test:models
@@ -62,13 +62,16 @@ function makeDB(w: World) {
     if (/^SELECT quota FROM users WHERE id/.test(one)) return { quota: w.user.quota };
     if (/^SELECT a\.model, a\.channel_id, c\.tags FROM abilities a JOIN channels c/.test(one)) {
       return { results: w.abilities.flatMap((a) => {
-        const ch = w.channels.find((c) => c.id === a.channel_id && c.status === 1);
+        const ch = w.channels.find((c) => c.id === a.channel_id && c.status === 1 && (!one.includes("<> 'openai-images'") || c.type !== 'openai-images'));
         return a.enabled === 1 && ch ? [{ model: a.model, channel_id: a.channel_id, tags: ch.tags }] : [];
       }) };
     }
     if (/^SELECT DISTINCT model FROM abilities/.test(one)) {
       const enabled = /enabled = 1/.test(one);
-      const rows = enabled ? w.abilities.filter((a) => a.enabled === 1) : w.abilities;
+      let rows = enabled ? w.abilities.filter((a) => a.enabled === 1) : w.abilities;
+      if (one.includes('channel_id IN (SELECT id FROM channels WHERE status = 1')) {
+        rows = rows.filter(a => w.channels.some(c => c.id === a.channel_id && c.status === 1 && (!one.includes("<> 'openai-images'") || c.type !== 'openai-images')));
+      }
       return { results: [...new Set(rows.map((a) => a.model))].sort().map((model) => ({ model })) };
     }
     if (/FROM abilities WHERE model (IN \(.*\)|= \?) AND enabled = 1/.test(one)) {
@@ -86,7 +89,7 @@ function makeDB(w: World) {
       for (const a of w.abilities) {
         if (a.enabled === 0) continue;
         const ch = w.channels.find((c: any) => c.id === a.channel_id);
-        if (!ch || ch.status !== 1) continue;
+        if (!ch || ch.status !== 1 || ch.type === 'openai-images') continue;
         const e = rows.get(a.model) ?? { d: 0, c: 0 };
         if (ch.type === 'decisions' || ch.type === 'systemone') e.d = 1; else e.c = 1;
         rows.set(a.model, e);
@@ -150,16 +153,42 @@ test('无效令牌 → 401', async () => {
   assert.equal(res.status, 401);
 });
 
-test('只列 enabled 的 abilities；decision-only 不在默认列表', async () => {
+test('只列启用的模型，决策模型不隐藏', async () => {
   const res = await call(makeWorld(), '/v1/models');
   assert.equal(res.status, 200);
-  assert.deepEqual(await ids(res), ['deepseek-flash', 'glm-5.2']);
+  assert.deepEqual(await ids(res), ['deepseek-flash', 'glm-5.2', '~typesafe/jev-latest']);
 });
 
-test('?capability=decisions 显式可查决策模型', async () => {
-  const res = await call(makeWorld(), '/v1/models?capability=decisions');
-  assert.equal(res.status, 200);
-  assert.deepEqual(await ids(res), ['~typesafe/jev-latest']);
+function catalogueWorld(): World {
+  const w = makeWorld();
+  w.channels[0].tags = '["chat"]';
+  w.channels.push(
+    { id: 2, type: 'openai-images', status: 1, tags: '["graphics"]', model_mapping: '{"picture":"native-image"}', config: '{"image_generation_prices":{"native-image":0.02,"glm-5.2":0.03}}' },
+    { id: 3, type: 'systemone', status: 1, tags: '["decision"]' },
+  );
+  w.abilities.push(
+    { model: 'picture', channel_id: 2, enabled: 1 },
+    { model: 'unpriced-image', channel_id: 2, enabled: 1 },
+    { model: 'glm-5.2', channel_id: 2, enabled: 1 },
+    { model: 'decision-model', channel_id: 3, enabled: 1 },
+  );
+  return w;
+}
+
+test('标准目录直接返回各类模型，包括未定价模型；同名只列一次', async () => {
+  const w = catalogueWorld();
+  const expected = ['decision-model', 'deepseek-flash', 'glm-5.2', 'picture', 'unpriced-image', '~typesafe/jev-latest'];
+  assert.deepEqual(await ids(await call(w, '/v1/models')), expected);
+  assert.deepEqual(await ids(await call(w, '/v1/models?capability=images')), expected);
+});
+
+test('合并目录分别执行渠道 ACL 和令牌模型白名单', async () => {
+  const w = catalogueWorld();
+  w.tokens[0].channel_acl = '{"mode":"whitelist","channels":["graphics","decision"]}';
+  w.tokens[0].models = 'picture,decision-model,deepseek-flash,unpriced-image';
+  assert.deepEqual(await ids(await call(w, '/v1/models')), ['decision-model', 'picture', 'unpriced-image']);
+  w.channels[1].status = 2;
+  assert.deepEqual(await ids(await call(w, '/v1/models')), ['decision-model']);
 });
 
 test('令牌 models 白名单与列表取交集', async () => {

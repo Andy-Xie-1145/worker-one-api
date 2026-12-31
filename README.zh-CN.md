@@ -107,11 +107,12 @@ curl https://<你的站点>/v1/chat/completions \
 | `POST /v1/chat/completions` | OpenAI Chat | `Authorization: Bearer sk-…` |
 | `POST /v1/responses` | OpenAI Responses | 同上 |
 | `POST /v1/images/generations` | OpenAI 生图（非流式） | 同上 |
+| `POST /v1/images/edits` | OpenAI 图片编辑（非流式） | 同上 |
 | `POST /v1/messages`、`POST /api/anthropic/v1/messages` | Anthropic Messages | `x-api-key`（也接受 `Authorization`） |
 | `POST /gemini/v1beta/models/{model}:generateContent`（`:streamGenerateContent?alt=sse`） | Gemini | `x-goog-api-key` |
 | `GET /gemini/v1beta/models`（`pageSize` / `pageToken`） | Gemini 模型列表 | `x-goog-api-key`（也接受 `Authorization: Bearer sk-…`） |
 | `POST /v1/decisions`、`POST /v1/systemone` | 决策协议 | `Authorization: Bearer sk-…` |
-| `GET /v1/models`（`?capability=decisions`） | 模型列表（决策模型默认不出现） | 同上 |
+| `GET /v1/models` | 直接列出当前令牌可见的聊天、生图和决策模型，无需参数 | 同上 |
 | `GET /v1/pricing` / `GET /v1/usage` | 当前 Key 的生效价格 / 用量 | 同上 |
 | `GET /api/status` · `GET /api/status/public` | 公开状态 | 无 |
 | `POST /api/cli` | 内置命令行 | 管理员 |
@@ -124,7 +125,17 @@ Anthropic SDK 的 base URL：`https://<站点>` 或 `https://<站点>/api/anthro
 
 向 `POST /v1/images/generations` 发送含 `model` 和 `prompt` 的 JSON。`n` 默认 1，可填 1–10；`size`、`quality`、`response_format` 等参数交给上游校验。网关保留上游 JSON 中的图片 Base64 或 URL。
 
-在渠道类型中选择 **OpenAI Images（生图）**（`openai-images`）。该类型只处理 Images，不承接聊天。`GET /v1/models?capability=images` 列出对此令牌可用且已配置按次或按张价的模型。渠道列表的「测试」需选模型并确认，只向当前渠道生成 1 张图；成功时显示预览和耗时，失败时显示脱敏错误详情。测试不扣网关令牌额度，但上游可能收费。「调用示例」不发送请求。
+图片编辑使用 [`POST /v1/images/edits`](https://developers.openai.com/api/reference/resources/images/methods/edit/)，复用同一生图渠道、模型映射、权限和计费。请求须显式填写 `model` 和 `prompt`。表单可用 `image` 上传单图、重复 `image[]` 上传多图，`mask` 可选：
+
+```sh
+curl "$GATEWAY/v1/images/edits" -H "Authorization: Bearer $GATEWAY_TOKEN" \
+  -F 'model=your-image-model' -F 'prompt=把背景改为浅蓝色' \
+  -F 'image=@source.png' -F 'mask=@mask.png'
+```
+
+也可发送 JSON `images` 引用（`image_url` 或 `file_id`），或用 `previous_request_id` 继续上游已保存的编辑。网关不下载引用图片；文件 ID 和续编辑 ID 必须在所选上游凭据下可用。请求体上限 32 MiB，暂不支持流式或部分图。编辑请求不进入临时抓包。
+
+在渠道类型中选择 **OpenAI Images（生图）**（`openai-images`）。该类型只处理 Images，不承接聊天。`GET /v1/models` 也会列出还未定价的生图模型；实际生成仍需配置价格，并调用 `POST /v1/images/generations`。渠道列表的「测试」需选模型并确认，只向当前渠道生成 1 张图；成功时显示预览和耗时，失败时显示脱敏错误详情。测试不扣网关令牌额度，但上游可能收费。「调用示例」不发送请求。
 
 ## 计费
 

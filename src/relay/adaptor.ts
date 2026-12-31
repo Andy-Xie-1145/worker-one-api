@@ -22,7 +22,7 @@ export interface ChatRequest {
 export interface BuiltRequest {
   url: string;
   headers: Record<string, string>;
-  body: string;
+  body: string | FormData;
 }
 
 /**

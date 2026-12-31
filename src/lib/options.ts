@@ -43,7 +43,7 @@ export interface Options {
    * 追加的 decision-only 模型名（见 lib/capability.ts）。
    *
    * 内置规则已经覆盖 jev；这里是给"上游又出了一个只走 Decisions 的模型"留的口子，
-   * 不用发版就能把它从 /v1/models 里摘掉、并挡在 chat/completions 之外。
+   * 不用发版就能把它挡在 chat/completions 之外；统一模型目录仍然可见。
    * **只增不减**：内置规则不能靠它关掉，否则一条配置就能把 Jev 放回聊天路上。
    */
   DecisionOnlyModels: string[];

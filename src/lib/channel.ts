@@ -148,10 +148,11 @@ export async function deleteAbilities(env: Env, channelId: number): Promise<void
  * 「令牌无权访问」（权限问题，403）。权限判定之前先问这一句，否则对不存在的
  * 模型回 403 会把调用方引去查令牌配置，而真正要修的是模型名或渠道声明。
  */
-type ChannelScope = 'images' | 'non-images';
+type ChannelScope = 'images' | 'non-images' | 'all';
 
 function channelScopeSql(scope?: ChannelScope): string {
   if (!scope) return '';
+  if (scope === 'all') return ' AND channel_id IN (SELECT id FROM channels WHERE status = 1)';
   const op = scope === 'images' ? '=' : '<>';
   return ` AND channel_id IN (SELECT id FROM channels WHERE status = 1 AND type ${op} '${IMAGE_CHANNEL_TYPE}')`;
 }
@@ -398,24 +399,10 @@ export function resolveChannelBilling(
   return images ? null : identity;
 }
 
-/** Images discovery follows the same explicit price opt-in and ACL as relay routing. */
-export async function listImageModels(env: Env, acl: TokenChannelAcl | null, options: Options): Promise<string[]> {
-  const rows = await env.DB.prepare(
-    `SELECT a.model, c.id, c.type, c.tags, c.model_mapping, c.config, c.price_config FROM abilities a JOIN channels c ON c.id = a.channel_id
-      WHERE a.enabled = 1 AND c.status = 1 AND c.type = '${IMAGE_CHANNEL_TYPE}' ORDER BY a.model`,
-  ).all<Pick<ChannelRow, 'id' | 'type' | 'tags' | 'model_mapping' | 'config' | 'price_config'> & { model: string }>();
-  const names = new Set<string>();
-  for (const row of rows.results ?? []) {
-    if (acl && !channelAclAllows(acl, row.id, parseChannelTags(row.tags))) continue;
-    if (resolveChannelBilling(row, row.model, mapModel(row, row.model), options)) names.add(row.model);
-  }
-  return [...names];
-}
-
 /** Models backed by an enabled channel the token may use (ignores transient cooldowns). */
-export async function channelAclModelNames(env: Env, acl: TokenChannelAcl, index: AliasIndex): Promise<Set<string>> {
+export async function channelAclModelNames(env: Env, acl: TokenChannelAcl, index: AliasIndex, scope: 'all' | 'non-images'): Promise<Set<string>> {
   const rows = await env.DB.prepare(
-    `SELECT a.model, a.channel_id, c.tags FROM abilities a JOIN channels c ON c.id = a.channel_id WHERE a.enabled = 1 AND c.status = 1 AND c.type <> '${IMAGE_CHANNEL_TYPE}'`,
+    `SELECT a.model, a.channel_id, c.tags FROM abilities a JOIN channels c ON c.id = a.channel_id WHERE a.enabled = 1 AND c.status = 1${scope === 'non-images' ? ` AND c.type <> '${IMAGE_CHANNEL_TYPE}'` : ''}`,
   ).all<{ model: string; channel_id: number; tags: string }>();
   const channelAllowed = new Map<number, boolean>();
   const names = new Set<string>();

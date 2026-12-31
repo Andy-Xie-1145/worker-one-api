@@ -121,11 +121,12 @@ others can be declared via built-in rules or `options.DecisionOnlyModels`.
 | `POST /v1/chat/completions` | OpenAI Chat | `Authorization: Bearer sk-…` |
 | `POST /v1/responses` | OpenAI Responses | same |
 | `POST /v1/images/generations` | OpenAI Images (non-streaming) | same |
+| `POST /v1/images/edits` | OpenAI image editing (non-streaming) | same |
 | `POST /v1/messages`, `POST /api/anthropic/v1/messages` | Anthropic Messages | `x-api-key` (also accepts `Authorization`) |
 | `POST /gemini/v1beta/models/{model}:generateContent` (`:streamGenerateContent?alt=sse`) | Gemini | `x-goog-api-key` |
 | `GET /gemini/v1beta/models` (`pageSize` / `pageToken`) | Gemini model list | `x-goog-api-key` (also accepts `Authorization: Bearer sk-…`) |
 | `POST /v1/decisions`, `POST /v1/systemone` | Decision protocols | `Authorization: Bearer sk-…` |
-| `GET /v1/models` (`?capability=decisions`) | model list (decision models hidden by default) | same |
+| `GET /v1/models` | unified list of chat, image generation and decision models visible to the token; no filter required | same |
 | `GET /v1/pricing` / `GET /v1/usage` | this key's effective prices / usage | same |
 | `GET /api/status` · `GET /api/status/public` | public status | none |
 | `POST /api/cli` | built-in CLI | admin |
@@ -139,7 +140,9 @@ decision dialects are auto-detected and cross-translated.
 
 Send JSON with `model` and `prompt` to `POST /v1/images/generations`. `n` defaults to 1 (range 1–10). Options such as `size`, `quality`, and `response_format` are passed through for the upstream to validate. The gateway returns the upstream JSON with its base64 images or URLs.
 
-Select the dedicated **OpenAI Images（生图）** (`openai-images`) channel type. `GET /v1/models?capability=images` lists priced image models available to the token. The channel's **Test** action requires confirmation and sends one generation to that channel only. It shows a preview and elapsed time or redacted upstream error details. The upstream may charge for the test; gateway token quota is not used. The **Request example** action makes no request.
+For [image edits](https://developers.openai.com/api/reference/resources/images/methods/edit/), send `POST /v1/images/edits` with an explicit `model` and `prompt`. Upload a single `image` or repeat `image[]` for multiple files; `mask` is optional. JSON `images` references (`image_url` or `file_id`) and `previous_request_id` are forwarded without fetching source images at the gateway. File IDs and previous request IDs must be accessible to the selected upstream credential. Edits use the same channels, model mapping, access rules and prices as generations. The body limit is 32 MiB; streaming and partial images are not supported. Edits are excluded from temporary wire capture.
+
+Select the dedicated **OpenAI Images（生图）** (`openai-images`) channel type. Image models appear in `GET /v1/models` even before a price is set; generation still requires a configured price and uses `POST /v1/images/generations`. The channel's **Test** action requires confirmation and sends one generation to that channel only. It shows a preview and elapsed time or redacted upstream error details. The upstream may charge for the test; gateway token quota is not used. The **Request example** action makes no request.
 
 ## Pricing
 

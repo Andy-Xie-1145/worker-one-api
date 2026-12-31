@@ -11,6 +11,7 @@ import { sampleModelFingerprint } from './lib/model-probe-sample';
 
 /* 临时抓包覆盖的入口：模型中继的三套协议、后台的渠道测试与拉取模型。 */
 const CAPTURE_PATH = /^\/(?:v1\/|v1beta\/|v1alpha\/|gemini\/|api\/anthropic\/|api\/channels\/(?:\d+\/test|fetch-models)$)/;
+const IMAGE_EDIT_PATH = '/v1/images/edits';
 
 const app = new Hono<{ Bindings: Env; Variables: Vars }>();
 
@@ -92,7 +93,9 @@ export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     let bundle: ReturnType<typeof captureBegin> | null = null;
     try {
-      if (request.method !== 'OPTIONS' && CAPTURE_PATH.test(new URL(request.url).pathname) && (await captureEnabled(env))) {
+      const path = new URL(request.url).pathname;
+      // Keep uploaded images, masks and edit state out of temporary wire captures.
+      if (request.method !== 'OPTIONS' && decodeURI(path) !== IMAGE_EDIT_PATH && CAPTURE_PATH.test(path) && (await captureEnabled(env))) {
         bundle = captureBegin(request);
       }
     } catch {

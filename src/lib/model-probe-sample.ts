@@ -105,7 +105,7 @@ const NATIVE_PATH: Readonly<Record<string, string>> = {
   openai: 'chat/completions', azure: 'chat/completions', 'openai-responses': 'responses', anthropic: 'messages', gemini: '',
 };
 
-function sampleRequest(channel: ChannelRow, model: string, challenge: Challenge): BuiltRequest {
+function sampleRequest(channel: ChannelRow, model: string, challenge: Challenge): BuiltRequest & { body: string } {
   const upstreamModel = mapModel(channel, model);
   const config = { ...parseConfig(channel), no_auto_cache: true };
   // Keep the measurement on the model itself: only the official challenge, not the channel's
@@ -121,13 +121,14 @@ function sampleRequest(channel: ChannelRow, model: string, challenge: Challenge)
       ? { max_completion_tokens: MAX_TOKENS } : { max_tokens: MAX_TOKENS }),
   };
   const adaptor = getAdaptor(channel.type);
-  if (channel.type === 'openai-responses') {
-    // The Responses native route supports disabling upstream retention. No tool, state or metadata.
-    return adaptor.passthrough!({ dialect: 'responses', body: {
+  // The Responses native route supports disabling upstream retention. No tool, state or metadata.
+  const built = channel.type === 'openai-responses'
+    ? adaptor.passthrough!({ dialect: 'responses', body: {
       model: upstreamModel, input: req.messages, max_output_tokens: MAX_TOKENS, store: false,
-    } }, req, ctx)!;
-  }
-  return adaptor.buildRequest(req, ctx);
+    } }, req, ctx)!
+    : adaptor.buildRequest(req, ctx);
+  if (typeof built.body !== 'string') throw new Error('Expected a JSON sample request');
+  return { ...built, body: built.body };
 }
 
 function textBlocks(parts: unknown, visibleType: string, ignoredTypes: string[] = []): string | null {

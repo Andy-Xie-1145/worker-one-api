@@ -12,7 +12,7 @@ import {
   MODEL_PRICE_NOT_CONFIGURED, type BillingIdentity, type RateSet,
 } from '../lib/pricing';
 import type { ProbeContext } from '../lib/pricing/expr';
-import { selectChannel, mapModel, parseConfig, listModels, listImageModels, csv, resolveChannelBilling, parseTokenAcl, anyChannelServes, channelAclModelNames, type TokenChannelAcl } from '../lib/channel';
+import { selectChannel, mapModel, parseConfig, listModels, csv, resolveChannelBilling, parseTokenAcl, anyChannelServes, channelAclModelNames, type TokenChannelAcl } from '../lib/channel';
 import { getAliasIndex, componentOf } from '../lib/alias';
 import { markRateLimited, clearRateLimit } from '../lib/cooldown';
 import {
@@ -24,7 +24,7 @@ import { getAdaptor } from '../relay';
 import { type AdaptorContext, type ChatRequest, type RelayMode, type InboundRawBody, type StreamState, INBOUND_RAW, newStreamState } from '../relay/adaptor';
 import { readSSE, sseChunk, SSE_DONE, SSE_HEADERS, type SSEEvent } from '../relay/sse';
 import { estimateUsage, normalizeUsage } from '../relay/openai';
-import { deliveredImageCount, IMAGE_CHANNEL_TYPE, IMAGE_GENERATIONS_PATH, validateImageRequest } from '../relay/images';
+import { deliveredImageCount, IMAGE_CHANNEL_TYPE, IMAGE_EDITS_PATH, IMAGE_GENERATIONS_PATH, readImageEdit, validateImageRequest } from '../relay/images';
 import { withoutRejectedReasoning } from '../relay/responses';
 import { DECISIONS_PATH, SYSTEMONE_PATH, decisionsPromptPayload, decisionsSupport, estimateDecisionsUsage } from '../relay/decisions';
 import {
@@ -93,37 +93,31 @@ function tierBilling(ctx: AdaptorContext, sent: string | undefined, reported: st
   };
 }
 
-/**
- * GET /v1/models — the model list across all enabled channels.
- *
- * 默认只列 chat 能力的模型。decision-only 的（Jev）**必须**被挡在外面：这份列表
- * 是各种客户端的模型选择器直接消费的，露出去就等于邀请它们把 Jev 发去
- * chat/completions。想要那份名单的，带 ?capability=decisions 显式来问。
- */
+/** GET /v1/models：统一目录，按令牌权限列全部模型，不按协议或价格过滤。 */
 relay.get('/models', async (c) => {
   const auth = await authenticateToken(c.env, c.req.header('Authorization') ?? '');
   if ('error' in auth) return c.json(errorBody(auth.error), auth.status as 401 | 403);
-  const capability = c.req.query('capability') === 'images' ? 'images' : c.req.query('capability') === 'decisions' ? 'decisions' : 'chat';
-  const visible = await visibleModels(c.env, auth.token, capability, parseTokenAcl(auth.token.channel_acl));
+  const visible = await visibleModels(c.env, auth.token, 'all', parseTokenAcl(auth.token.channel_acl));
   return c.json({
     object: 'list',
     data: visible.map((id) => ({ id, object: 'model', created: 1700000000, owned_by: 'one-api' })),
   });
 });
 
-async function visibleModels(env: Env, token: TokenRow, capability: 'chat' | 'decisions' | 'images', channelAcl?: TokenChannelAcl | null): Promise<string[]> {
-  const options = await getOptions(env);
-  // Discovery uses the same protocol scope and explicit image price opt-in as routing.
-  const models = capability === 'images'
-    ? await listImageModels(env, channelAcl ?? null, options)
-    : filterByCapability(await listModels(env, 'non-images'), capability, options, await channelDeclaredDecisionOnly(env));
+async function visibleModels(env: Env, token: TokenRow, capability: 'chat' | 'all', channelAcl: TokenChannelAcl | null): Promise<string[]> {
+  const scope = capability === 'chat' ? 'non-images' : 'all';
+  const models = await listModels(env, scope);
+  // Gemini 的原生目录仍只列 generateContent 模型。
+  const visible = capability === 'chat'
+    ? filterByCapability(models, 'chat', await getOptions(env), await channelDeclaredDecisionOnly(env))
+    : models;
   const allowed = csv(token.models);
-  if (!allowed.length && !channelAcl) return models;
+  if (!allowed.length && !channelAcl) return visible;
   const index = await getAliasIndex(env);
   // 块内任一名字在令牌白名单 = 全块可见（可用别名一并列出）。
   const modelNames = allowed.length ? new Set(allowed.flatMap((name) => componentOf(index, name))) : null;
-  const routedNames = channelAcl && capability !== 'images' ? await channelAclModelNames(env, channelAcl, index) : null;
-  return models.filter((m) => (!modelNames || modelNames.has(m)) && (!routedNames || routedNames.has(m)));
+  const routedNames = channelAcl ? await channelAclModelNames(env, channelAcl, index, scope) : null;
+  return visible.filter((m) => (!modelNames || modelNames.has(m)) && (!routedNames || routedNames.has(m)));
 }
 relay.get('/models/:model', (c) =>
   c.json({ id: c.req.param('model'), object: 'model', created: 1700000000, owned_by: 'one-api' }),
@@ -211,6 +205,7 @@ relay.post('/chat/completions', (c) => handleRelay(c, 'chat', 'chat/completions'
 relay.post('/completions', (c) => handleRelay(c, 'completions', 'completions'));
 relay.post('/embeddings', (c) => handleRelay(c, 'embeddings', 'embeddings'));
 relay.post(`/${IMAGE_GENERATIONS_PATH}`, (c) => handleRelay(c, 'images', IMAGE_GENERATIONS_PATH));
+relay.post(`/${IMAGE_EDITS_PATH}`, (c) => handleRelay(c, 'images', IMAGE_EDITS_PATH));
 
 /**
  * POST /v1/decisions — OpenRouter Decisions API（Jev）。
@@ -415,8 +410,14 @@ async function runRelay(
   let inbound: AnthropicRequest | null = null;
   /** 客户端原始请求体：同方言直通要用它（chat 中枢承载不了 cache_control 这类字段）。 */
   let rawInbound: any;
+  const imageEdit = mode === 'images' && path === IMAGE_EDITS_PATH;
   try {
-    const raw = simulation?.body ?? await c.req.json();
+    let raw;
+    if (imageEdit) {
+      const edit = await readImageEdit(c.req.raw);
+      if ('error' in edit) return fail(edit.error, 'invalid_request_error', edit.status);
+      raw = edit.body;
+    } else raw = simulation?.body ?? await c.req.json();
     rawInbound = raw;
     if (protocol === 'anthropic') {
       inbound = raw as AnthropicRequest;
@@ -432,7 +433,7 @@ async function runRelay(
     if (e instanceof ResponsesInboundError || e instanceof GeminiInboundError) return fail(e.message, 'invalid_request_error', 400);
     return fail('Request body is not valid JSON', 'invalid_request_error', 400);
   }
-  if (mode === 'images') {
+  if (mode === 'images' && !imageEdit) {
     const error = validateImageRequest(body);
     if (error) return fail(error, 'invalid_request_error', 400);
   }
@@ -1169,6 +1170,7 @@ async function attemptUpstream(c: any, args: AttemptArgs): Promise<AttemptResult
           headers: built.headers,
           body: outboundBody,
           signal: ctrl.signal,
+          ...(path === IMAGE_EDITS_PATH ? { redirect: 'manual' as const } : {}),
         });
       /* 临时抓包（见 lib/capture.ts）：登记过就旁路记录这次上游尝试，语义不变。 */
       const cap = captureOf(c.req.raw);
@@ -1204,7 +1206,7 @@ async function attemptUpstream(c: any, args: AttemptArgs): Promise<AttemptResult
     } catch {
       parsed = errorBody(text.slice(0, 2000) || `Upstream returned ${upstream.status}`, 'upstream_error');
     }
-    if (!retried && upstream.status === 400 && protocol === 'responses' && channel.type === 'openai-responses') {
+    if (!retried && upstream.status === 400 && protocol === 'responses' && channel.type === 'openai-responses' && typeof outboundBody === 'string') {
       const clean = withoutRejectedReasoning(outboundBody, parsed);
       if (clean) {
         outboundBody = clean;
@@ -1265,7 +1267,10 @@ async function attemptUpstream(c: any, args: AttemptArgs): Promise<AttemptResult
         settleRef: reservation.settleRef,
         fixedBilling: fixedBilling(reservation, count),
       }));
-      return { kind: 'ok', response: Response.json(json, { headers: { 'X-OneAPI-Channel': String(channel.id) } }) };
+      const headers = new Headers({ 'X-OneAPI-Channel': String(channel.id) });
+      const upstreamRequestId = upstream.headers.get('x-request-id');
+      if (upstreamRequestId) headers.set('x-request-id', upstreamRequestId);
+      return { kind: 'ok', response: Response.json(json, { headers }) };
     }
     const { body: converted, usage, serviceTier: reportedTier } = adaptor.convertResponse(json, ctx);
     // 上游报告的实际服务档位（响应体，或 Gemini 的响应头）；没报告就不带，结算退回发出去的档位。

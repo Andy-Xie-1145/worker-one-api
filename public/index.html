@@ -2285,6 +2285,8 @@ async function loadHealth(view) {
 async function pageLogs(view) {
   const rows = await api('/logs?limit=200');
   const TYPE = { 1: '充值', 2: '消费', 3: '管理', 4: '系统' };
+  const channelLabel = (r) => r.channel_id > 0
+    ? `${r.channel_name ? esc(r.channel_name) + ' ' : ''}<span class="muted">#${esc(r.channel_id)}</span>` : '—';
 
   // 活跃请求面板：每 5s 自刷新；页面被切走（DOM 断开）后自动停止。
   const live = $('<div class="card" style="margin-bottom:12px"><div class="row" style="margin-bottom:8px"><h2 style="margin:0;flex:1">进行中</h2><span class="muted" id="inflightHint">加载中…</span></div><div id="inflightBody" class="muted">—</div></div>');
@@ -2292,8 +2294,9 @@ async function pageLogs(view) {
   holder.append(live);
   holder.append($(`<div class="card">
     <div class="row" style="margin-bottom:12px"><h2 style="margin:0;flex:1">日志</h2><span class="muted">全站视角 · 最近 200 条</span></div>
-    ${table(['时间', '类型', '用户', '令牌', '模型', '渠道模型', '输入', '输出', '耗时', '消耗', '详情'], rows, (l) => `<tr>
+    ${table(['时间', '类型', '用户', '令牌', '渠道', '模型', '渠道模型', '输入', '输出', '耗时', '消耗', '详情'], rows, (l) => `<tr>
       <td>${ts(l.created_at)}</td><td>${TYPE[l.type] || l.type}</td><td>${esc(l.username)}</td><td>${esc(l.token_name)}</td>
+      <td>${channelLabel(l)}</td>
       <td class="mono">${esc(l.model_name)}</td>
       <td class="mono">${l.upstream_model && l.upstream_model !== l.model_name ? esc(l.upstream_model) : '—'}</td>
       <td>${l.prompt_tokens}</td><td>${l.completion_tokens}</td>
@@ -2315,7 +2318,7 @@ async function pageLogs(view) {
       <td>${Math.max(0, Math.round((d.now - r.started_at) * 1000) / 1000).toFixed(0)}s</td>
       <td>${esc(r.token_name)}</td><td class="mono">${esc(r.model_name)}</td>
       <td>${esc(r.protocol)}</td><td>${PHASE[r.phase] || esc(r.phase)}${r.stream ? '（流）' : ''}</td>
-      <td>${r.channel_name ? esc(r.channel_name) : '—'}</td></tr>`) : '<span class="muted">当前没有进行中的请求。</span>';
+      <td>${channelLabel(r)}</td></tr>`) : '<span class="muted">当前没有进行中的请求。</span>';
   };
   const tick = async () => {
     if (!holder.isConnected) { clearInterval(timer); return; }

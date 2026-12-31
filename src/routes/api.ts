@@ -1114,7 +1114,11 @@ api.get('/health/events', requireAdmin, async (c) => {
 api.get('/logs', requireAdmin, async (c) => {
   const limit = Math.min(500, Math.max(1, Number(c.req.query('limit')) || 100));
   const offset = Math.max(0, Number(c.req.query('offset')) || 0);
-  const rows = await c.env.DB.prepare('SELECT * FROM logs ORDER BY id DESC LIMIT ? OFFSET ?').bind(limit, offset).all();
+  const rows = await c.env.DB.prepare(
+    `SELECT l.*, ch.name AS channel_name FROM logs l
+     LEFT JOIN channels ch ON ch.id = l.channel_id
+     ORDER BY l.id DESC LIMIT ? OFFSET ?`,
+  ).bind(limit, offset).all();
   return c.json(ok(rows.results ?? []));
 });
 

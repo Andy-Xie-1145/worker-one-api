@@ -318,6 +318,18 @@ test('存在性优先于权限：受限令牌请求**存在但不被允许**的�
   } finally { mock.restore(); }
 });
 
+test('管理日志按实际渠道 ID 关联名称，保留已删除渠道及无渠道记录', async () => {
+  const { db, env } = setup('');
+  db.exec(`INSERT INTO logs (user_id, created_at, type, channel_id) VALUES (1,1,2,2),(1,2,2,1),(1,3,3,0);
+           DELETE FROM channels WHERE id=1;`);
+  assert.equal((await call(env, '/api/logs')).status, 401);
+  const res = await admin(env, 'GET', '/api/logs?limit=3');
+  assert.equal(res.status, 200);
+  const rows = (await res.json() as any).data;
+  assert.deepEqual(rows.map((r: any) => [r.channel_id, r.channel_name]), [[0, null], [1, null], [2, 'B']]);
+  assert.ok(rows.every((r: any) => !('key' in r)));
+});
+
 test('中继已返回拒绝时，进行中列表不再显示选路中（未选到渠道、ACL、余额）', async () => {
   const { db, env } = setup('');
   const mock = mockUpstream();

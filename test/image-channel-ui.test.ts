@@ -81,6 +81,26 @@ test('渠道类型限制单位；新旧生图价使用同一价格区且分别�
   assert.match(els.imageExample.textContent, /"model": "alias"/);
 });
 
+test('渠道币种切换保留 USD 草稿，人民币输入换算且表达式不变', async () => {
+  const els: Record<string, Element> = Object.fromEntries(['type', 'models', 'model_mapping', 'config', 'imageBox', 'pcRows', 'pcHint', 'fill', 'imageExample', 'currency', 'status'].map((id) => [id, new Element()]));
+  const dlg = { querySelector: (id: string) => id === '[data-fx-currency]' ? els.currency : id === '[data-fx-status]' ? els.status : els[id.slice(1)], querySelectorAll: () => [] };
+  Object.assign(els.imageBox, { querySelector: dlg.querySelector });
+  els.type.value = 'openai'; els.models.value = 'model'; els.currency.value = 'USD';
+  const client = load(location, undefined, async () => ({ source: 'static', rates: { USD: 1, CNY: 7, EUR: 1, HKD: 8, JPY: 150 } }));
+  const original = { model: { in: 1, out: '2*(context>1000?2:1)' } };
+  client.wireChannelPricing(dlg, { price_config: original });
+  await Promise.resolve(); await Promise.resolve();
+  els.currency.value = 'CNY'; els.currency.emit('change');
+  assert.match(els.pcRows.innerHTML, /data-field="in" value="7"/);
+  assert.match(els.pcRows.innerHTML, /2\*\(context&gt;1000\?2:1\)/);
+  assert.equal(client.channelPricePatch((dlg as any)._priceDrafts, original, false), undefined);
+  const row = { dataset: { pcm: 'model' } };
+  els.pcRows.emit('input', { target: { dataset: { field: 'in' }, value: '14', closest: () => row } });
+  assert.deepEqual(client.channelPricePatch((dlg as any)._priceDrafts, original, false), { model: { in: 2, out: original.model.out } });
+  els.currency.value = 'USD'; els.currency.emit('change');
+  assert.match(els.pcRows.innerHTML, /data-field="in" value="2"/);
+});
+
 test('渠道覆盖提交新格式；空白继承，未修改不发送，显式清空发送 {}', () => {
   const original = { real: { mode: 'image', usd: 0.04 } };
   const drafts = new Map([['real', ui.priceDraft(original.real)]]);
@@ -153,6 +173,30 @@ test('全局价格页加载固定和 Token 价，切换单位并提交后端可�
     assert.deepEqual(validatePriceSpec(spec), { ok: true, spec });
     assert.deepEqual(ui.draftPriceSpec(ui.priceDraft(spec)), spec);
   }
+});
+test('全局人民币编辑及兜底价保存为 USD，切换币种不产生覆盖', async () => {
+  const els = new Map<string, Element>();
+  const get = (id: string) => { if (!els.has(id)) els.set(id, new Element()); return els.get(id)!; };
+  const currency = new Element(); currency.value = 'USD';
+  const status = new Element();
+  const calls: any[] = [];
+  const client = load(location, undefined, async (path: string, params?: any) => {
+    if (params) { calls.push(JSON.parse(JSON.stringify(params.body))); return {}; }
+    if (path === '/pricing/exchange-rates') return { source: 'static', rates: { USD: 1, CNY: 7, EUR: 1, HKD: 8, JPY: 150 } };
+    return { built_in: { model: { in: 1, out: '2*(n>1?2:1)' } }, default_price: { in: 1, out: 2 } };
+  }, { getElementById: get, createElement: () => ({ style: {} }) }, (markup: string) => markup, () => {});
+  const view = { replaceChildren() {}, querySelector: (s: string) => s === '[data-fx-currency]' ? currency : status };
+  await client.loadPricing(view); await Promise.resolve();
+  get('editToggle').onclick!();
+  currency.value = 'CNY'; currency.emit('change');
+  assert.match(get('tbl').innerHTML, /data-field="in" value="7"/);
+  assert.equal(get('dpIn').value, 7);
+  assert.match(get('saveHint').textContent, /0 行未保存/);
+  const tr = { dataset: { idx: '0' }, firstElementChild: { querySelector: () => null, prepend() {} } };
+  get('tbl').emit('input', { target: { dataset: { field: 'in' }, value: '14', closest: () => tr } });
+  get('dpOut').emit('input', { target: { value: '21' } });
+  await get('saveAll').onclick!();
+  assert.deepEqual(calls[0], { overrides: { model: { in: 2, out: '2*(n>1?2:1)' } }, default_price: { in: 1, out: 3 } });
 });
 test('生图弹窗在确认前不发请求，确认后只测试选中的模型并显示预览和耗时', async () => {
   const controls: Record<string, any> = {

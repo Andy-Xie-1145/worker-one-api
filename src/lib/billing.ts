@@ -114,6 +114,13 @@ export async function postConsume(
     options: Options;
     elapsedMs: number;
     content?: string;
+    /** 运维追踪与结算标识独立；重试可能换结算标识，不换请求 ID。 */
+    trace?: {
+      requestId: string;
+      protocol: string;
+      attempt: number;
+      outcome: 'gateway_finished' | 'stream_failed' | 'client_cancelled';
+    };
     /**
      * 结算标识（`fin:<tokenId>:<uuid>`，与预留的 ref 同一个后缀）。
      *
@@ -216,8 +223,9 @@ export async function postConsume(
     env.DB.prepare('UPDATE tokens SET used_quota = used_quota + ?, accessed_time = ? WHERE id = ?').bind(quota, now, token.id),
     env.DB.prepare('UPDATE channels SET used_quota = used_quota + ? WHERE id = ?').bind(quota, channelId),
     env.DB.prepare(
-      `INSERT INTO logs (user_id, created_at, type, content, username, token_name, model_name, upstream_model, quota, prompt_tokens, completion_tokens, channel_id, elapsed_ms, billing_meta)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO logs (user_id, created_at, type, content, username, token_name, model_name, upstream_model, quota, prompt_tokens, completion_tokens, channel_id, elapsed_ms, billing_meta,
+                         request_id, trace_protocol, trace_attempt, trace_outcome)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).bind(
       user.id, now, LogTypeConsume, content, user.username, token.name, modelName, args.upstreamModel ?? '', quota,
       usage.prompt_tokens, usage.completion_tokens, channelId, elapsedMs,
@@ -243,6 +251,10 @@ export async function postConsume(
         ...(requestedTier ? { requested_service_tier: requestedTier } : {}),
         ...(args.reportedServiceTier && args.reportedServiceTier !== serviceTier ? { served_service_tier: args.reportedServiceTier } : {}),
       }),
+      args.trace?.requestId ?? null,
+      args.trace?.protocol ?? null,
+      args.trace?.attempt ?? null,
+      args.trace?.outcome ?? null,
     ),
   ];
   if (delta !== 0 && !token.unlimited_quota) {

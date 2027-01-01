@@ -54,6 +54,7 @@ function fixture() {
       delete: async (k: string) => { cache.delete(k); },
     },
     ASSETS: { fetch: async () => new Response('not found', { status: 404 }) },
+    ADMIN_KEY: 'trace-test-admin',
   };
   async function call(body: unknown = request, auth = true, endpoint = path, method = 'POST', extraHeaders: Record<string, string> = {}) {
     const tasks: Promise<unknown>[] = [];
@@ -71,7 +72,14 @@ function fixture() {
     return copy;
   }
   const balance = () => db.prepare('SELECT remain_quota FROM tokens WHERE user_id = 1').get()?.remain_quota;
-  return { db, call, balance, cache };
+  const trace = async (id: string) => {
+    const response = await worker.fetch(new Request(`https://gateway.test/api/request-traces/${id}`, {
+      headers: { Authorization: 'Bearer trace-test-admin' },
+    }), env as never, { waitUntil: () => {} } as never);
+    assert.equal(response.status, 200);
+    return (await response.json() as any).data;
+  };
+  return { db, call, balance, cache, trace };
 }
 
 test('生图入口使用映射后的模型调用 OpenAI Images，原样返回图片', async (t) => {
@@ -91,16 +99,92 @@ test('生图入口使用映射后的模型调用 OpenAI Images，原样返回图
   assert.deepEqual(await res.json(), reply);
 });
 
+test('429 重试的图片响应保留上游 ID，并通过网关 ID 关联追踪与结算', async (t) => {
+  const { db, call, balance, trace } = fixture();
+  t.after(() => db.close());
+  db.exec(`INSERT INTO channels (id, type, key, name, status, priority, base_url, models, model_mapping, config) VALUES
+    (2, 'openai-images', 'fallback-key', 'Fallback', 1, 5, 'https://fallback.test', 'image-alias', '{"image-alias":"gpt-image-2"}', '{"image_generation_prices":{"gpt-image-2":0.06}}');
+    INSERT INTO abilities (model, channel_id, enabled, priority, weight) VALUES ('image-alias', 2, 1, 5, 1);`);
+  const attempts: Array<[string, unknown]> = [];
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    attempts.push([url, balance()]);
+    return attempts.length === 1
+      ? Response.json({ error: { message: 'rate limited' } }, { status: 429 })
+      : Response.json(reply, { headers: { 'x-request-id': 'upstream-image-id' } });
+  });
+  const res = await call(request, true, path, 'POST', { Origin: 'https://client.test', 'X-OneAPI-Request-ID': 'client-supplied' });
+  assert.equal(res.status, 200, await res.clone().text());
+  const id = res.headers.get('X-OneAPI-Request-ID');
+  assert.match(id ?? '', /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
+  assert.equal(res.headers.get('x-request-id'), 'upstream-image-id');
+  assert.match(res.headers.get('access-control-expose-headers') ?? '', /\bX-OneAPI-Request-ID\b/i);
+  assert.deepEqual(attempts, [['https://images.test/v1/images/generations', 960_000], ['https://fallback.test/v1/images/generations', 940_000]]);
+  assert.equal(balance(), 940_000);
+  const logs = db.prepare('SELECT request_id, trace_protocol, trace_attempt, trace_outcome, quota FROM logs WHERE request_id = ? AND type = 2').all(id);
+  assert.equal(logs.length, 1);
+  assert.equal(logs[0].trace_attempt, 1);
+  assert.equal(logs[0].trace_outcome, 'gateway_finished');
+  assert.equal(logs[0].quota, 60_000);
+  const events = db.prepare('SELECT trace_kind, attempt FROM relay_events WHERE request_id = ? ORDER BY id').all(id);
+  assert.ok(events.some(e => e.trace_kind === 'attempt' && e.attempt === 0));
+  const data = await trace(id!);
+  assert.equal(data.request_id, id);
+  assert.equal(data.model_name, 'image-alias');
+  assert.equal(data.protocol, logs[0].trace_protocol);
+  assert.equal(data.active, false);
+  assert.equal(data.outcome.kind, 'gateway_finished');
+  assert.equal(data.settlement.quota, 60_000);
+  assert.equal(data.settlement.cost_usd, 0.12);
+  assert.equal(data.settlement.attempt, 1);
+  assert.equal(data.attempts_truncated, false);
+  assert.ok(data.attempts.some((event: any) => event.kind === 'attempt' && event.attempt === 0 && event.status === 429));
+});
+
 test('没有有效令牌或请求体不合法时，不调用生图上游', async (t) => {
   const { db, call, balance } = fixture();
   t.after(() => db.close());
   const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json(reply));
-  assert.equal((await call(request, false)).status, 401);
+  const unauthenticated = await call(request, false);
+  assert.equal(unauthenticated.status, 401);
+  assert.equal(unauthenticated.headers.get('X-OneAPI-Request-ID'), null);
+  assert.equal(db.prepare('SELECT COUNT(*) AS count FROM relay_events WHERE request_id IS NOT NULL').get()?.count, 0);
   for (const body of [null, { ...request, model: '' }, { ...request, prompt: ' ' }, { ...request, n: null }, { ...request, n: 11 }, { ...request, stream: true }]) {
     assert.equal((await call(body)).status, 400);
   }
   assert.equal(fetch.mock.callCount(), 0);
   assert.equal(balance(), 1_000_000);
+});
+
+test('流已输出后上游报错：HTTP 200、失败追踪与按 token 结算共存', async (t) => {
+  const { db, call, balance, trace } = fixture();
+  t.after(() => db.close());
+  db.exec(`UPDATE channels SET type='openai', price_config='{"gpt-image-2":{"in":1,"out":2}}'`);
+  t.mock.method(globalThis, 'fetch', async () => new Response(
+    'data: {"id":"ok","choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}]}\n\n' +
+    'data: {"error":{"message":"upstream failed","code":"inband_upstream_error"}}\n\n',
+    { headers: { 'content-type': 'text/event-stream' } },
+  ));
+  const res = await call({ model: 'image-alias', messages: [{ role: 'user', content: 'hello' }], stream: true }, true, '/v1/chat/completions');
+  assert.equal(res.status, 200);
+  const id = res.headers.get('X-OneAPI-Request-ID');
+  assert.match(id ?? '', /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
+  const text = await res.text();
+  assert.match(text, /hello/);
+  assert.match(text, /upstream failed/);
+  const log = db.prepare('SELECT request_id, trace_protocol, trace_attempt, trace_outcome, quota FROM logs WHERE request_id = ? AND type = 2').get(id);
+  assert.ok(log);
+  assert.equal(log.trace_outcome, 'stream_failed');
+  assert.equal(log.trace_attempt, 0);
+  assert.ok(Number(log.quota) > 0);
+  assert.equal(balance(), 1_000_000 - Number(log.quota));
+  const events = db.prepare('SELECT trace_kind, attempt FROM relay_events WHERE request_id = ?').all(id);
+  assert.ok(events.some(e => e.trace_kind === 'stream' && e.attempt === 0));
+  const data = await trace(id!);
+  assert.equal(data.request_id, id);
+  assert.equal(data.outcome.kind, 'stream_failed');
+  assert.equal(data.settlement.quota, log.quota);
+  assert.equal(data.settlement.attempt, 0);
+  assert.ok(data.attempts.some((event: any) => event.kind === 'stream' && event.attempt === 0));
 });
 
 test('生图遵守令牌的模型白名单', async (t) => {

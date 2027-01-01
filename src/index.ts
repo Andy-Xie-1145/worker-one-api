@@ -53,6 +53,7 @@ const relayCors = cors({
   origin: '*',
   allowHeaders: ['Authorization', 'Content-Type', 'Accept', 'x-api-key', 'anthropic-version', 'anthropic-beta'],
   allowMethods: ['GET', 'POST', 'OPTIONS'],
+  exposeHeaders: ['X-OneAPI-Request-ID'],
   maxAge: 86400,
 });
 app.use('/v1/*', relayCors);

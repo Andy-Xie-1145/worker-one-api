@@ -3,108 +3,371 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>API 聚合网关 · Workers</title>
+<title>API 聚合网关 · 运维工作台</title>
 <style>
 :root{
-  --bg:#f6f7f9; --panel:#fff; --border:#e3e6ea; --text:#1b1f24; --muted:#6b7480;
-  --accent:#2f6feb; --accent-fg:#fff; --ok:#1a7f37; --warn:#9a6700; --err:#cf222e;
-  --radius:10px; --shadow:0 1px 2px rgba(0,0,0,.05),0 4px 14px rgba(0,0,0,.04);
+  color-scheme:light;
+  --bg:#f3f5f7; --panel:#ffffff; --panel-2:#edf1f4; --panel-hover:#f6f8fa;
+  --border:#d8dfe6; --border-subtle:#e6ebf0;
+  --text:#111821; --muted:#556270;
+  --accent:#0f766e; --accent-hover:#115e59; --accent-solid:#0f766e; --accent-solid-hover:#115e59; --accent-fg:#ffffff; --accent-soft:rgba(15,118,110,.09);
+  --ok:#157347; --ok-bg:#eaf6ef; --warn:#9a5b00; --warn-bg:#fef5e7; --err:#c42b37; --err-bg:#fdecee;
+  --radius:8px; --radius-sm:6px;
+  --shadow:0 1px 2px rgba(17,24,33,.05);
+  --shadow-lg:0 12px 32px rgba(17,24,33,.16);
+  --sidebar-w:216px;
+  --font-sans:ui-sans-serif,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+  --font-mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;
 }
-@media (prefers-color-scheme:dark){:root{
-  --bg:#0d1117; --panel:#161b22; --border:#2a313a; --text:#e6edf3; --muted:#8b949e;
-  --accent:#3b82f6; --ok:#3fb950; --warn:#d29922; --err:#f85149;
-  --shadow:0 1px 2px rgba(0,0,0,.4);
-}}
-*{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--text);font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif}
+@media (prefers-color-scheme:dark){
+  :root:not([data-theme="light"]){
+    color-scheme:dark;
+    --bg:#0c1015; --panel:#131920; --panel-2:#1a222c; --panel-hover:#17202a;
+    --border:#273240; --border-subtle:#1d2632;
+    --text:#e6edf3; --muted:#8b98a8;
+    --accent:#2dd4bf; --accent-hover:#5eead4; --accent-solid:#0f766e; --accent-solid-hover:#115e59; --accent-fg:#ffffff; --accent-soft:rgba(45,212,191,.11);
+    --ok:#3fb975; --ok-bg:rgba(63,185,117,.14); --warn:#e0a832; --warn-bg:rgba(224,168,50,.15); --err:#f46670; --err-bg:rgba(244,102,112,.15);
+    --shadow:0 1px 2px rgba(0,0,0,.35);
+    --shadow-lg:0 14px 36px rgba(0,0,0,.55);
+  }
+}
+:root[data-theme="dark"]{
+  color-scheme:dark;
+  --bg:#0c1015; --panel:#131920; --panel-2:#1a222c; --panel-hover:#17202a;
+  --border:#273240; --border-subtle:#1d2632;
+  --text:#e6edf3; --muted:#8b98a8;
+  --accent:#2dd4bf; --accent-hover:#5eead4; --accent-solid:#0f766e; --accent-solid-hover:#115e59; --accent-fg:#ffffff; --accent-soft:rgba(45,212,191,.11);
+  --ok:#3fb975; --ok-bg:rgba(63,185,117,.14); --warn:#e0a832; --warn-bg:rgba(224,168,50,.15); --err:#f46670; --err-bg:rgba(244,102,112,.15);
+  --shadow:0 1px 2px rgba(0,0,0,.35);
+  --shadow-lg:0 14px 36px rgba(0,0,0,.55);
+}
+
+*,*::before,*::after{box-sizing:border-box}
+html,body{margin:0;padding:0;min-height:100%;background:var(--bg);color:var(--text)}
+body{font:13.5px/1.5 var(--font-sans);-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
 a{color:var(--accent);text-decoration:none}
-button{font:inherit;cursor:pointer;border:1px solid var(--border);background:var(--panel);color:var(--text);padding:6px 12px;border-radius:8px}
-button:hover{border-color:var(--accent)}
-button.primary{background:var(--accent);color:var(--accent-fg);border-color:var(--accent)}
-button.danger{color:var(--err);border-color:var(--border)}
-button.danger:hover{border-color:var(--err)}
-button:disabled{opacity:.5;cursor:not-allowed}
-input,select,textarea{font:inherit;padding:7px 10px;border:1px solid var(--border);border-radius:8px;background:var(--panel);color:var(--text);width:100%}
-textarea{min-height:70px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px}
-label{display:block;margin:10px 0 4px;color:var(--muted);font-size:12.5px}
-.wrap{max-width:1180px;margin:0 auto;padding:20px}
-header{display:flex;align-items:center;gap:14px;padding:12px 20px;border-bottom:1px solid var(--border);background:var(--panel)}
-header h1{font-size:15px;margin:0;font-weight:600}
-nav{display:flex;gap:2px;flex-wrap:wrap;margin-left:auto}
-nav button{border:none;background:none;padding:6px 11px;border-radius:8px;color:var(--muted)}
-nav button.active{background:var(--bg);color:var(--text);font-weight:600}
-.card{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);padding:16px;box-shadow:var(--shadow);margin-bottom:16px}
-.card h2{margin:0 0 12px;font-size:14px;font-weight:600}
-.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
-.grid{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(220px,1fr))}
-.stats{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(160px,1fr))}
-.stat{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);padding:14px}
-.stat .v{font-size:22px;font-weight:600;margin-top:2px}
-.stat .k{color:var(--muted);font-size:12px}
-table{width:100%;border-collapse:collapse;font-size:13px}
-th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--border);vertical-align:top}
-th{color:var(--muted);font-weight:500;font-size:12px;white-space:nowrap}
-tbody tr:hover{background:var(--bg)}
-.scroll{overflow-x:auto}
-code,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px}
-.tag{display:inline-block;padding:1px 7px;border-radius:20px;font-size:11.5px;border:1px solid var(--border)}
-.tag.ok{color:var(--ok);border-color:currentColor}
-.tag.err{color:var(--err);border-color:currentColor}
-.tag.warn{color:var(--warn);border-color:currentColor}
-.ac-wrap{position:relative;flex:1;min-width:220px}
-.ac-menu{position:absolute;top:calc(100% + 3px);left:0;right:0;background:var(--panel);border:1px solid var(--border);border-radius:8px;box-shadow:var(--shadow);z-index:30;max-height:260px;overflow:auto;padding:4px 0}
-.ac-item{padding:6px 12px;cursor:pointer;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px}
-.ac-item:hover{background:var(--bg)}
+a:hover{text-decoration:underline;text-underline-offset:2px}
+
+/* Controls & focus */
+button{
+  font:inherit;font-size:13px;line-height:1.25;cursor:pointer;
+  border:1px solid var(--border);background:var(--panel);color:var(--text);
+  padding:6px 11px;border-radius:var(--radius-sm);
+  display:inline-flex;align-items:center;justify-content:center;gap:5px;
+  transition:border-color .12s,background-color .12s,color .12s;
+  white-space:nowrap;
+}
+button:hover:not(:disabled){border-color:var(--accent);background:var(--panel-hover)}
+button:disabled{opacity:.48;cursor:not-allowed}
+button.primary{background:var(--accent-solid);color:var(--accent-fg);border-color:var(--accent-solid);font-weight:550}
+button.primary:hover:not(:disabled){background:var(--accent-solid-hover);border-color:var(--accent-solid-hover)}
+button.ghost{background:transparent;border-color:transparent;color:var(--muted)}
+button.ghost:hover:not(:disabled){background:var(--panel-2);color:var(--text);border-color:transparent}
+button.danger{color:var(--err);border-color:color-mix(in srgb,var(--err) 30%,var(--border));background:transparent}
+button.danger:hover:not(:disabled){border-color:var(--err);background:var(--err-bg)}
+button.btn-sm{padding:4px 8px;font-size:12px}
+button.btn-warn{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 38%,var(--border));background:var(--warn-bg)}
+button.btn-warn:hover:not(:disabled){border-color:var(--warn)}
+
+input,select,textarea{
+  font:inherit;font-size:13px;line-height:1.4;
+  padding:6px 10px;border:1px solid var(--border);border-radius:var(--radius-sm);
+  background:var(--panel);color:var(--text);width:100%;max-width:100%;
+  transition:border-color .12s;
+}
+input:hover:not(:disabled),select:hover:not(:disabled),textarea:hover:not(:disabled){border-color:color-mix(in srgb,var(--accent) 45%,var(--border))}
+input:disabled,select:disabled,textarea:disabled{background:var(--panel-2);color:var(--muted);cursor:not-allowed}
+textarea{min-height:74px;font-family:var(--font-mono);font-size:12.5px;line-height:1.5;resize:vertical}
+input[type=checkbox],input[type=radio]{accent-color:var(--accent-solid)}
+label{display:block;margin:12px 0 4px;color:var(--muted);font-size:12.5px;font-weight:500}
+button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,summary:focus-visible,[tabindex]:focus-visible{
+  outline:2px solid var(--accent);outline-offset:2px;
+}
+
+/* Unified workbench shell */
+.shell{display:grid;grid-template-columns:var(--sidebar-w) minmax(0,1fr);min-height:100vh}
+.sidebar{
+  position:sticky;top:0;height:100vh;z-index:30;
+  display:flex;flex-direction:column;
+  background:var(--panel);border-right:1px solid var(--border);
+  min-width:0;
+}
+.side-top{padding:14px 14px 12px;border-bottom:1px solid var(--border-subtle);display:flex;align-items:center;justify-content:space-between;gap:8px}
+.brand{min-width:0;display:flex;flex-direction:column;gap:4px}
+.brand-title{font-size:14.5px;font-weight:650;letter-spacing:-.01em;margin:0;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.brand-state{display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:var(--ok);font-weight:500}
+.brand-state::before{content:"●";font-size:8px}
+.side-top-actions{display:none;align-items:center;gap:6px;flex:0 0 auto}
+.side-nav{flex:1;overflow-y:auto;padding:10px 10px 14px;display:flex;flex-direction:column;gap:14px}
+.nav-group{display:flex;flex-direction:column;gap:2px}
+.nav-group-label{font-size:11px;font-weight:600;color:var(--muted);padding:0 9px 4px;letter-spacing:.02em}
+.side-nav button{
+  width:100%;justify-content:flex-start;border:1px solid transparent;background:transparent;
+  color:var(--muted);padding:6px 9px;border-radius:var(--radius-sm);font-size:13px;font-weight:500;
+  position:relative;
+}
+.side-nav button:hover{color:var(--text);background:var(--panel-2);border-color:transparent}
+.side-nav button.active{
+  color:var(--accent);background:var(--accent-soft);font-weight:600;border-color:transparent;
+}
+.side-nav button.active::before{
+  content:"";position:absolute;left:-10px;top:6px;bottom:6px;width:3px;border-radius:0 2px 2px 0;background:var(--accent);
+}
+.side-foot{padding:10px;border-top:1px solid var(--border-subtle);display:flex;flex-direction:column;gap:6px}
+.side-foot-row{display:flex;gap:6px}
+.side-foot-row button{flex:1;font-size:12px;padding:6px 8px}
+
+.main-col{min-width:0;display:flex;flex-direction:column}
+.wrap{width:100%;max-width:1360px;margin:0 auto;padding:20px 24px 40px;min-width:0}
+
+/* Page header */
+.page-head{display:flex;align-items:flex-end;justify-content:space-between;gap:12px 16px;flex-wrap:wrap;margin-bottom:16px}
+.page-head-main{min-width:0}
+.page-head h1{font-size:20px;line-height:1.25;font-weight:650;letter-spacing:-.015em;margin:0}
+.page-sub{font-size:12.5px;color:var(--muted);margin:3px 0 0;max-width:86ch}
+.page-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+
+/* Surfaces & layout helpers */
+.card{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);padding:16px;box-shadow:var(--shadow);margin-bottom:14px;min-width:0}
+.card h2{margin:0 0 12px;font-size:14px;font-weight:620;letter-spacing:-.005em}
+.card h3{margin:0 0 8px;font-size:13.5px;font-weight:600}
+.card-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+.card-head h2{margin:0}
+.card-tight{padding:12px 14px}
+.card-note{font-size:12.5px;color:var(--muted);margin:8px 0 0;line-height:1.55}
+.row{display:flex;gap:8px 10px;align-items:center;flex-wrap:wrap}
+.row-between{justify-content:space-between}
+.grid{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(210px,100%),1fr))}
+.trace-form{display:flex;align-items:flex-end;gap:8px 10px;flex-wrap:wrap}
+.trace-form label{flex:1 1 18rem;min-width:0;max-width:37rem;margin:0}
+.trace-result{min-width:0;margin-top:12px;padding-top:12px;border-top:1px solid var(--border-subtle)}
+.trace-summary{display:flex;gap:10px 28px;flex-wrap:wrap;margin:10px 0 12px}
+.trace-summary>div{min-width:0;overflow-wrap:anywhere}
+.trace-summary dt{font-size:12px;color:var(--muted)}
+.trace-summary dd{margin:3px 0 0}
+.trace-id{min-width:0;overflow-wrap:anywhere}
+
+/* Hairline summary strip (replaces uniform boxy KPI card grids) */
+.stats{
+  display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));
+  background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);
+  margin-bottom:14px;overflow:hidden;box-shadow:var(--shadow);
+}
+.stat{padding:12px 16px;min-width:0;border-right:1px solid var(--border-subtle);border-bottom:1px solid var(--border-subtle);margin-right:-1px;margin-bottom:-1px}
+.stat .k{color:var(--muted);font-size:12px;font-weight:500}
+.stat .v{font-size:20px;line-height:1.3;font-weight:650;margin-top:3px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.stat .v.is-err{color:var(--err)}
+.stat .v.is-warn{color:var(--warn)}
+.stat .v.is-ok{color:var(--ok)}
+
+/* Callouts & states */
+.callout{
+  display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;
+  padding:10px 14px;border-radius:var(--radius);margin-bottom:14px;
+  border:1px solid var(--border);border-left:3px solid var(--accent);background:var(--panel);
+  font-size:13px;min-width:0;
+}
+.callout.err{border-left-color:var(--err);background:var(--err-bg);border-color:color-mix(in srgb,var(--err) 28%,var(--border))}
+.callout.warn{border-left-color:var(--warn);background:var(--warn-bg);border-color:color-mix(in srgb,var(--warn) 30%,var(--border))}
+.callout h2{font-size:13.5px;margin:0 0 3px;color:var(--text)}
+.callout.err h2,.callout.err strong{color:var(--err)}
+.callout.warn h2,.callout.warn strong{color:var(--warn)}
+.callout p{margin:0;color:var(--text)}
+.callout .muted{color:var(--muted)}
+.state-box{
+  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;
+  padding:36px 16px;text-align:center;color:var(--muted);
+  background:var(--panel);border:1px dashed var(--border);border-radius:var(--radius);
+}
+.state-box.err{border-style:solid;border-left:3px solid var(--err);color:var(--err);background:var(--err-bg)}
+
+/* Tables */
+.scroll{width:100%;max-width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--panel)}
+table{width:100%;border-collapse:collapse;font-size:13px;font-variant-numeric:tabular-nums}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--border-subtle);vertical-align:middle}
+thead th{background:var(--panel-2);color:var(--muted);font-weight:580;font-size:12px;border-bottom:1px solid var(--border);white-space:nowrap}
+tbody tr:last-child td{border-bottom:0}
+tbody tr:hover{background:var(--panel-hover)}
+tbody tr.row-warn{background:color-mix(in srgb,var(--warn) 7%,transparent)}
+tbody tr.row-warn:hover{background:color-mix(in srgb,var(--warn) 11%,transparent)}
+tbody tr.row-muted{color:var(--muted)}
+tbody tr.row-muted .channel-name{color:var(--muted)}
+tbody tr.row-err{background:color-mix(in srgb,var(--err) 6%,transparent)}
+tbody tr.row-err:hover{background:color-mix(in srgb,var(--err) 10%,transparent)}
+th.num,td.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+td.empty-cell{text-align:center;color:var(--muted);padding:24px 12px}
+td.cell-top{vertical-align:top}
+.model-cell{min-width:130px;max-width:260px;overflow-wrap:anywhere;word-break:break-word;line-height:1.4}
+.err-cell{min-width:160px;max-width:300px;overflow-wrap:anywhere;word-break:break-word;font-size:12px;line-height:1.45;color:var(--muted)}
+.err-cell.is-err{color:var(--err)}
+.actions-cell{white-space:nowrap}
+.actions-cell .act-group{display:inline-flex;align-items:center;gap:4px;flex-wrap:nowrap}
+.subline{display:block;font-size:11.5px;color:var(--muted);margin-top:1px;overflow-wrap:anywhere}
+
+/* Distinct identifiers for channels vs upstream models */
+.channel-ref{display:inline-flex;align-items:center;gap:5px;flex-wrap:wrap;min-width:142px;line-height:1.35}
+.channel-name{font-weight:560;color:var(--text);word-break:keep-all;overflow-wrap:break-word}
+.id-chip{
+  display:inline-block;font-family:var(--font-mono);font-size:11px;line-height:1.35;
+  padding:1px 5px;border-radius:4px;background:var(--panel-2);border:1px solid var(--border);
+  color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap;
+}
+.upstream-chip{
+  display:inline-block;font-family:var(--font-mono);font-size:11.5px;line-height:1.35;
+  padding:2px 6px;border-radius:4px;background:var(--accent-soft);color:var(--accent);
+  border:1px solid color-mix(in srgb,var(--accent) 26%,transparent);
+  min-width:110px;max-width:230px;overflow-wrap:anywhere;word-break:break-word;
+}
+.inline-code{font-family:var(--font-mono);font-size:12px;background:var(--panel-2);padding:1px 5px;border-radius:4px;border:1px solid var(--border-subtle)}
+
+code,.mono{font-family:var(--font-mono);font-size:12.5px}
 .muted{color:var(--muted)}
-.center{min-height:80vh;display:grid;place-items:center}
-.auth{width:340px}
-#toast{position:fixed;top:16px;right:16px;z-index:99;display:flex;flex-direction:column;gap:8px}
-.toast{background:var(--panel);border:1px solid var(--border);border-left:3px solid var(--accent);border-radius:8px;padding:10px 14px;box-shadow:var(--shadow);max-width:360px}
+
+/* Non-color-only status & semantic tags */
+.tag{
+  display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;
+  font-size:11.5px;font-weight:520;line-height:1.35;white-space:nowrap;
+  border:1px solid var(--border);background:var(--panel-2);color:var(--text);
+}
+.tag.ok{color:var(--ok);background:var(--ok-bg);border-color:color-mix(in srgb,var(--ok) 32%,transparent)}
+.tag.ok::before{content:"●";font-size:7.5px}
+.tag.warn{color:var(--warn);background:var(--warn-bg);border-color:color-mix(in srgb,var(--warn) 36%,transparent)}
+.tag.warn::before{content:"▲";font-size:7.5px}
+.tag.err{color:var(--err);background:var(--err-bg);border-color:color-mix(in srgb,var(--err) 32%,transparent)}
+.tag.err::before{content:"■";font-size:7px}
+.tag.neutral{color:var(--muted);background:var(--panel-2);border-color:var(--border)}
+.tag.neutral::before{content:"○";font-size:7.5px}
+.tag.accent{color:var(--accent);background:var(--accent-soft);border-color:color-mix(in srgb,var(--accent) 30%,transparent)}
+button.tag{padding:2px 8px;cursor:pointer}
+button.tag:hover{border-color:var(--accent);color:var(--text)}
+
+/* Filter bar / segmented pills */
+.toolbar{display:flex;align-items:center;justify-content:space-between;gap:8px 12px;flex-wrap:wrap;margin-bottom:10px}
+.toolbar-left,.toolbar-right{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+.seg{display:inline-flex;gap:2px;padding:2px;border-radius:var(--radius-sm);background:var(--panel-2);border:1px solid var(--border);flex-wrap:wrap;max-width:100%}
+.seg button{border:1px solid transparent;background:transparent;color:var(--muted);padding:4px 9px;font-size:12px;border-radius:4px}
+.seg button:hover:not(:disabled){color:var(--text);background:color-mix(in srgb,var(--panel) 60%,transparent);border-color:transparent}
+.seg button[aria-pressed=true]{background:var(--panel);color:var(--text);font-weight:600;border-color:var(--border);box-shadow:var(--shadow)}
+.seg button.has-warn{color:var(--warn)}
+.seg button.has-warn[aria-pressed=true]{border-color:color-mix(in srgb,var(--warn) 48%,var(--border));background:var(--warn-bg);color:var(--warn)}
+.seg .cnt{font-variant-numeric:tabular-nums;color:var(--muted);font-size:11.5px;margin-left:2px}
+.check-inline{display:inline-flex;align-items:center;gap:6px;margin:0;color:var(--text);font-size:12.5px;font-weight:450;cursor:pointer;white-space:nowrap}
+.check-inline input{width:auto;margin:0}
+
+/* Live indicator */
+.live-dot{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+.live-dot::before{content:"○";font-size:9px;color:var(--muted)}
+.live-dot.is-active{color:var(--accent);font-weight:550}
+.live-dot.is-active::before{content:"●";color:var(--accent);animation:livePulse 1.8s ease-in-out infinite}
+@keyframes livePulse{0%,100%{opacity:1}50%{opacity:.35}}
+
+/* Currency & exchange rate strip */
+.fx-bar{
+  display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;
+  padding:9px 12px;margin:8px 0 12px;
+  background:var(--panel-2);border:1px solid var(--border);border-radius:var(--radius-sm);
+}
+.fx-field{display:inline-flex;align-items:center;gap:7px;margin:0;color:var(--text);font-size:12.5px;font-weight:550;white-space:nowrap}
+.fx-field select{width:auto;min-width:132px;padding:4px 8px;font-size:12.5px;background:var(--panel)}
+.fx-meta{font-size:12.5px;color:var(--text);font-variant-numeric:tabular-nums;overflow-wrap:anywhere;flex:1;min-width:200px}
+.fx-unit-note{font-size:12px;color:var(--muted);margin:0 0 10px;line-height:1.5}
+
+/* Sticky save bar */
+.save-bar{
+  position:sticky;bottom:0;z-index:15;margin-top:12px;
+  display:flex;align-items:center;gap:10px;flex-wrap:wrap;
+  padding:10px 14px;background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);
+  box-shadow:var(--shadow-lg);
+}
+.save-bar[hidden]{display:none}
+
+/* Collapsible reference details */
+details.ref-details{padding:0}
+details.ref-details>summary{
+  cursor:pointer;padding:12px 16px;font-weight:600;font-size:13.5px;color:var(--text);
+  list-style-position:inside;border-radius:var(--radius);
+}
+details.ref-details[open]>summary{border-bottom:1px solid var(--border-subtle);border-radius:var(--radius) var(--radius) 0 0}
+details.ref-details .ref-body{padding:14px 16px}
+
+/* Autocomplete */
+.ac-wrap{position:relative;flex:1;min-width:200px}
+.ac-menu{position:absolute;top:calc(100% + 4px);left:0;right:0;background:var(--panel);border:1px solid var(--border);border-radius:var(--radius-sm);box-shadow:var(--shadow-lg);z-index:30;max-height:260px;overflow:auto;padding:4px 0}
+.ac-item{padding:6px 12px;cursor:pointer;font-family:var(--font-mono);font-size:12.5px}
+.ac-item:hover{background:var(--panel-2)}
+
+/* Unlock screen */
+.center{min-height:100vh;display:grid;place-items:center;padding:20px}
+.auth{width:min(380px,100%);padding:24px;box-shadow:var(--shadow-lg)}
+.auth h1{font-size:18px;margin:0 0 4px;font-weight:650}
+
+/* Toasts & build banner */
+#toast{position:fixed;top:14px;right:14px;z-index:120;display:flex;flex-direction:column;gap:8px;max-width:min(380px,calc(100vw - 28px));pointer-events:none}
+.toast{pointer-events:auto;background:var(--panel);border:1px solid var(--border);border-left:3px solid var(--accent);border-radius:var(--radius-sm);padding:10px 13px;box-shadow:var(--shadow-lg);font-size:13px;overflow-wrap:anywhere}
 .toast.err{border-left-color:var(--err)}
 .toast.ok{border-left-color:var(--ok)}
-.build-banner{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);z-index:99;display:flex;gap:10px;align-items:center;
-  background:var(--panel);border:1px solid var(--border);border-left:3px solid var(--warn);border-radius:8px;
-  padding:10px 14px;box-shadow:var(--shadow);max-width:min(720px,92vw)}
-dialog{border:1px solid var(--border);border-radius:var(--radius);background:var(--panel);color:var(--text);padding:0;max-width:620px;width:92vw;box-shadow:var(--shadow)}
-dialog::backdrop{background:rgba(0,0,0,.45)}
-.dlg-body{padding:18px;max-height:74vh;overflow:auto}
-.dlg-foot{display:flex;gap:8px;justify-content:flex-end;padding:12px 18px;border-top:1px solid var(--border)}
-.bar{height:6px;background:var(--bg);border-radius:4px;overflow:hidden}
-.bar>i{display:block;height:100%;background:var(--accent)}
-.term{background:#0d1117;border:1px solid var(--border);border-radius:var(--radius);overflow:hidden}
-.term-out{height:420px;overflow:auto;padding:12px;white-space:pre-wrap;word-break:break-word;color:#e6edf3;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;line-height:1.5}
-.term-out .term-err{color:#f85149}
-.term-out .term-hint{color:#8b949e}
-.term-in{display:flex;align-items:center;gap:6px;padding:9px 12px;border-top:1px solid #2a313a}
-.term-in .ps{color:#3fb950;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;white-space:nowrap}
-.term-in input{flex:1;background:#161b22;border:1px solid #2a313a;color:#e6edf3;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;padding:5px 8px}
-.term-in input:focus{outline:none;border-color:var(--accent)}
+.build-banner{
+  position:fixed;left:50%;bottom:16px;transform:translateX(-50%);z-index:120;
+  display:flex;gap:10px;align-items:center;flex-wrap:wrap;
+  background:var(--panel);border:1px solid var(--border);border-left:3px solid var(--warn);
+  border-radius:var(--radius);padding:10px 14px;box-shadow:var(--shadow-lg);max-width:min(720px,92vw);
+}
+
+/* Dialogs */
+dialog{
+  border:1px solid var(--border);border-radius:var(--radius);background:var(--panel);color:var(--text);
+  padding:0;width:min(680px,calc(100vw - 24px));max-height:90vh;box-shadow:var(--shadow-lg);overflow:hidden;
+}
+dialog::backdrop{background:rgba(12,16,21,.52);backdrop-filter:blur(2px)}
+.dlg-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:13px 18px;border-bottom:1px solid var(--border-subtle);background:var(--panel)}
+.dlg-head h2{margin:0;font-size:15px;font-weight:650;min-width:0;overflow-wrap:anywhere}
+.dlg-close{border:0;background:transparent;color:var(--muted);padding:4px 8px;font-size:18px;line-height:1;border-radius:var(--radius-sm)}
+.dlg-close:hover{background:var(--panel-2);color:var(--text)}
+.dlg-body{padding:16px 18px;max-height:calc(90vh - 118px);overflow:auto}
+.dlg-foot{display:flex;gap:8px;justify-content:flex-end;align-items:center;padding:11px 18px;border-top:1px solid var(--border-subtle);background:var(--panel-2)}
+
+/* Terminal */
+.term{background:#0c1015;border:1px solid var(--border);border-radius:var(--radius);overflow:hidden}
+.term-out{height:420px;overflow:auto;padding:12px 14px;white-space:pre-wrap;word-break:break-word;color:#e6edf3;font-family:var(--font-mono);font-size:12.5px;line-height:1.55}
+.term-out .term-err{color:#f46670}
+.term-out .term-hint{color:#8b98a8}
+.term-in{display:flex;align-items:center;gap:6px;padding:9px 12px;border-top:1px solid #273240;background:#131920}
+.term-in .ps{color:#3fb975;font-family:var(--font-mono);font-size:12.5px;white-space:nowrap}
+.term-in input{flex:1;background:#0c1015;border:1px solid #273240;color:#e6edf3;font-family:var(--font-mono);font-size:12.5px;padding:5px 8px}
+.term-in input:focus{border-color:#2dd4bf}
+
 .spin{width:14px;height:14px;border:2px solid var(--border);border-top-color:var(--accent);border-radius:50%;animation:spin .8s linear infinite;display:inline-block;vertical-align:-2px}
 @keyframes spin{to{transform:rotate(360deg)}}
-.image-api{margin:14px 0 0;padding:10px 12px 12px;border-left:3px solid var(--accent);background:var(--bg)}
-.image-api h3{font-size:14px;margin:0 0 4px}
+@media (prefers-reduced-motion:reduce){
+  .spin,.live-dot.is-active::before{animation:none}
+}
+
+/* Image channel & pricing controls */
+.image-api{margin:14px 0 0;padding:10px 12px 12px;border-left:3px solid var(--accent);background:var(--panel-2);border-radius:0 var(--radius-sm) var(--radius-sm) 0}
+.image-api h3{font-size:13.5px;margin:0 0 4px}
 .image-api p{margin:4px 0 8px}
 .price-controls{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
-.price-controls select,.price-controls input{width:112px;max-width:100%}
+.price-controls select{width:112px;max-width:100%}
+.price-controls input{width:114px;max-width:100%}
 .price-controls input[inputmode=decimal]{width:144px}
-.channel-price-row{padding:8px 0;overflow-wrap:anywhere}
-.channel-price-row+.channel-price-row{border-top:1px solid var(--border)}
-.channel-price-row .price-controls{margin-top:4px}
-.legacy-image-price{margin-top:5px;color:var(--muted)}
+.channel-price-row{padding:9px 0;overflow-wrap:anywhere}
+.channel-price-row+.channel-price-row{border-top:1px solid var(--border-subtle)}
+.channel-price-row .price-controls{margin-top:5px}
+.legacy-image-price{margin-top:6px;color:var(--muted);font-size:12px}
 .legacy-image-price input{width:144px;max-width:100%}
-.price-controls :focus-visible,.legacy-image-price :focus-visible,.image-api summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-.image-example{overflow-wrap:anywhere}
-.image-example{white-space:pre-wrap;background:var(--bg);padding:10px 12px;margin:6px 0 0;border:1px solid var(--border);border-radius:8px}
-.image-test-notice{margin:0 0 12px;padding:8px 10px;border-left:3px solid var(--warn);background:var(--bg)}
+.image-example{overflow-wrap:anywhere;white-space:pre-wrap;background:var(--panel-2);padding:10px 12px;margin:6px 0 0;border:1px solid var(--border);border-radius:var(--radius-sm);font-size:12px}
+.image-test-notice{margin:0 0 12px;padding:8px 10px;border-left:3px solid var(--warn);background:var(--warn-bg);border-radius:0 var(--radius-sm) var(--radius-sm) 0;font-size:12.5px}
 .image-test-status{margin:10px 0 0;overflow-wrap:anywhere}
 .image-test-status:empty{margin:0}
-.image-test-detail{max-height:34vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;margin:8px 0 0;padding:10px 12px;background:var(--bg);border:1px solid var(--border);border-left:3px solid var(--err);border-radius:8px;font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}
-.image-test-preview{max-width:100%;max-height:48vh;object-fit:contain;border-radius:8px;margin-top:8px}
+.image-test-detail{max-height:34vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;margin:8px 0 0;padding:10px 12px;background:var(--err-bg);border:1px solid color-mix(in srgb,var(--err) 30%,var(--border));border-left:3px solid var(--err);border-radius:var(--radius-sm);font:12.5px/1.5 var(--font-mono)}
+.image-test-preview{max-width:100%;max-height:48vh;object-fit:contain;border-radius:var(--radius-sm);margin-top:8px;border:1px solid var(--border)}
+
+/* Model probe modal */
 .model-probe p{margin:4px 0 8px;overflow-wrap:anywhere}
-.model-probe .probe-notice{padding:8px 10px;border-left:3px solid var(--warn);background:var(--bg);margin:0 0 10px}
-.model-probe .probe-result{background:var(--bg);padding:10px 12px;margin:12px 0;border-radius:8px;overflow-wrap:anywhere}
-.model-probe h3{margin:0;font-size:14px}
-.model-probe .probe-facts{display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 12px;margin:8px 0 0;font-size:12.5px}
+.model-probe .probe-notice{padding:8px 10px;border-left:3px solid var(--warn);background:var(--warn-bg);border-radius:0 var(--radius-sm) var(--radius-sm) 0;margin:0 0 10px;font-size:12.5px}
+.model-probe .probe-result{background:var(--panel-2);border:1px solid var(--border-subtle);padding:11px 13px;margin:12px 0;border-radius:var(--radius-sm);overflow-wrap:anywhere}
+.model-probe h3{margin:0;font-size:13.5px}
+.model-probe .probe-facts{display:grid;grid-template-columns:auto minmax(0,1fr);gap:5px 12px;margin:8px 0 0;font-size:12.5px}
 .model-probe .probe-facts dt{color:var(--muted)}
 .model-probe .probe-facts dd{margin:0;min-width:0}
 .model-probe .probe-candidates{margin:6px 0 0;padding-left:20px;font-size:12.5px}
@@ -112,9 +375,111 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
 .model-probe fieldset{border:0;padding:0;margin:0;min-width:0}
 .model-probe fieldset :disabled{opacity:.6}
 .model-probe textarea{min-height:60px}
-.model-probe .probe-enable{display:flex;gap:8px;align-items:center;color:var(--text);font-size:14px;font-weight:600;align-self:center}
+.model-probe .probe-enable{display:flex;gap:8px;align-items:center;color:var(--text);font-size:13.5px;font-weight:580;align-self:center}
 .model-probe .probe-enable input{width:auto}
-.model-probe :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+
+/* Gateway overview (hierarchy: compact account strip -> hero trend chart -> model table -> slim endpoint) */
+.gateway-overview{--chart-color:var(--accent);--chart-axis:78px;font-variant-numeric:tabular-nums}
+.overview-heading{display:flex;justify-content:space-between;align-items:flex-end;gap:12px;flex-wrap:wrap;margin-bottom:14px}
+.overview-heading h1{font-size:20px;font-weight:650;letter-spacing:-.015em;line-height:1.25;margin:0}
+.overview-section-head{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+.overview-balance{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+.overview-meta{font-size:12px;color:var(--muted)}
+.overview-updated{text-align:right;font-variant-numeric:tabular-nums}
+.overview-warning{border-left:3px solid var(--err);background:var(--err-bg);border-color:color-mix(in srgb,var(--err) 30%,var(--border));padding:10px 14px;color:var(--err);font-weight:500}
+.overview-warning a{color:var(--err);text-decoration:underline;font-weight:600;margin-left:6px}
+.overview-warning[hidden]{display:none}
+.overview-accounts{
+  display:grid;grid-template-columns:1fr 1fr;
+  background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);
+  margin-bottom:14px;overflow:hidden;box-shadow:var(--shadow);
+}
+.overview-account{margin:0;border:0;border-radius:0;box-shadow:none;padding:13px 18px;min-width:0}
+.overview-account+.overview-account{border-left:1px solid var(--border-subtle)}
+.overview-account .overview-value{display:block;font-size:24px;line-height:1.2;font-weight:650;margin-top:3px;letter-spacing:-.02em;overflow-wrap:anywhere}
+.overview-trend-card{padding:16px 18px}
+.card .overview-section-head h2{font-size:14.5px;font-weight:620;margin:0}
+.overview-ranges{display:inline-flex;gap:2px;padding:2px;border-radius:var(--radius-sm);background:var(--panel-2);border:1px solid var(--border)}
+.overview-ranges button{background:transparent;border-color:transparent;padding:4px 10px;font-size:12px;min-width:44px;color:var(--muted);border-radius:4px}
+.overview-ranges button[aria-pressed=true]{color:var(--text);border-color:var(--border);background:var(--panel);font-weight:600;box-shadow:var(--shadow)}
+.overview-ranges button:hover{color:var(--text);border-color:transparent}
+.overview-metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-top:12px}
+.overview-metric{
+  display:block;text-align:left;min-width:0;padding:10px 13px;border-radius:var(--radius-sm);
+  border:1px solid var(--border-subtle);border-top:2px solid var(--border);background:var(--panel-2);
+}
+.overview-metric:hover:not(:disabled){border-color:color-mix(in srgb,var(--chart-color) 55%,var(--border));background:var(--panel)}
+.overview-metric[aria-pressed=true]{border-top-color:var(--chart-color);border-color:color-mix(in srgb,var(--chart-color) 35%,var(--border));border-top-width:2px;background:var(--panel);box-shadow:var(--shadow)}
+.overview-metric[aria-pressed=true] .overview-meta{color:var(--accent);font-weight:600}
+.overview-metric strong{display:block;font-size:19px;line-height:1.25;margin-top:3px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.overview-figure{margin:16px 0 0}
+.overview-graph{position:relative;margin:10px 10px 0 var(--chart-axis);height:clamp(192px,26vw,278px);border-left:1px solid var(--border);border-bottom:1px solid var(--border)}
+.overview-gridline{position:absolute;left:-1px;right:0;border-top:1px dashed var(--border);top:var(--position)}
+.overview-gridline:last-of-type{border-top-style:solid}
+.overview-gridline>span{position:absolute;right:100%;margin-right:9px;transform:translateY(-50%);white-space:nowrap;font-variant-numeric:tabular-nums}
+.overview-graph svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible;color:var(--chart-color)}
+.overview-graph polyline{stroke:currentColor;stroke-width:2.25;stroke-linecap:round;stroke-linejoin:round;vector-effect:non-scaling-stroke;fill:none}
+.overview-graph polygon{fill:currentColor;opacity:.11}
+.overview-times{position:relative;height:1.5em;margin:8px 10px 0 var(--chart-axis)}
+.overview-times time{position:absolute;left:var(--position);transform:translateX(-50%);white-space:nowrap;font-variant-numeric:tabular-nums}
+.overview-times time:first-child{transform:none}
+.overview-times time:last-child{transform:translateX(-100%)}
+.overview-caption{text-align:right;margin-top:4px}
+.overview-chart-status{display:grid;min-height:clamp(210px,26vw,290px);place-content:center;text-align:center;background:var(--panel-2);border:1px dashed var(--border);padding:16px;margin-top:14px;border-radius:var(--radius-sm)}
+.overview-chart-status[hidden]{display:none}
+.overview-models{margin-top:10px}
+.overview-models td:not(:first-child),.overview-models th:not(:first-child){text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
+.overview-models td:first-child{min-width:140px;max-width:340px;overflow-wrap:anywhere}
+.overview-connection{display:flex;align-items:center;justify-content:space-between;gap:10px 16px;flex-wrap:wrap;padding:12px 16px;background:var(--panel-2);box-shadow:none}
+.overview-connection-info{min-width:0}
+.overview-connection h2{font-size:13px;margin:0 0 2px}
+.overview-connection p{margin:0;font-size:12px}
+.overview-connection code{
+  display:inline-block;padding:5px 10px;border-radius:var(--radius-sm);
+  background:var(--panel);border:1px solid var(--border);overflow-wrap:anywhere;max-width:100%;
+  color:var(--text);font-size:12.5px;
+}
+
+/* Responsive: tablet & mobile (including 390px) */
+@media (max-width:959px){
+  .shell{display:block;min-height:100vh}
+  .sidebar{position:sticky;top:0;height:auto;border-right:0;border-bottom:1px solid var(--border);box-shadow:var(--shadow)}
+  .side-top{padding:10px 12px}
+  .side-top-actions{display:flex}
+  .brand{flex-direction:row;align-items:center;gap:8px}
+  .brand-title{font-size:14px}
+  .side-nav{
+    flex-direction:row;flex-wrap:nowrap;gap:4px;overflow-x:auto;-webkit-overflow-scrolling:touch;
+    scrollbar-width:none;padding:6px 10px;border-top:1px solid var(--border-subtle);
+  }
+  .side-nav::-webkit-scrollbar{display:none}
+  .nav-group{display:contents}
+  .nav-group-label{display:none}
+  .side-nav button{flex:0 0 auto;width:auto;padding:5px 10px;font-size:12.5px;white-space:nowrap}
+  .side-nav button.active::before{left:6px;right:6px;top:auto;bottom:-6px;width:auto;height:2px;border-radius:2px 2px 0 0}
+  .side-foot{display:none}
+  .wrap{padding:14px 12px 32px}
+}
+@media (max-width:600px){
+  .gateway-overview{--chart-axis:62px}
+  .overview-heading h1,.page-head h1{font-size:18px}
+  .overview-accounts{grid-template-columns:1fr}
+  .overview-account{padding:12px 14px}
+  .overview-account+.overview-account{border-left:0;border-top:1px solid var(--border-subtle)}
+  .overview-account .overview-value{font-size:21px}
+  .overview-trend-card{padding:14px 12px}
+  .overview-metrics{gap:6px}
+  .overview-metric{padding:8px 8px}
+  .overview-metric strong{font-size:14.5px}
+  .overview-times time:nth-child(even){display:none}
+  .card{padding:13px 12px}
+  .stats{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .stat{padding:10px 12px}
+  .stat .v{font-size:17px}
+  .fx-field{white-space:normal}
+  .fx-meta{min-width:0;flex-basis:100%}
+  .term-out{height:320px}
+}
 </style>
 </head>
 <body>
@@ -141,7 +506,28 @@ const QUOTA_PER_USD = 500000;
  * 所以页面每隔几分钟、以及每次切回标签页/获得焦点时，都跟 /api/status 对一次构建号：
  * 不一致先自动重载一次，重载后还不一致就挂横幅让人硬刷新，绝不带着旧逻辑继续跑。
  */
-const SPA_BUILD = '2026-12-27.3';
+const SPA_BUILD = '2027-01-02.1';
+const THEME_STORAGE = 'oneapi_theme';
+const THEME_CYCLE = ['auto', 'light', 'dark'];
+const THEME_LABELS = { auto: '主题：跟随系统', light: '主题：浅色', dark: '主题：深色' };
+const THEME_SHORT = { auto: '自动', light: '浅色', dark: '深色' };
+function getThemePref() {
+  const saved = localStorage.getItem(THEME_STORAGE);
+  return THEME_CYCLE.includes(saved) ? saved : 'auto';
+}
+function applyTheme(pref) {
+  const root = document.documentElement;
+  if (pref === 'light' || pref === 'dark') root.dataset.theme = pref;
+  else delete root.dataset.theme;
+}
+function cycleTheme() {
+  const next = THEME_CYCLE[(THEME_CYCLE.indexOf(getThemePref()) + 1) % THEME_CYCLE.length];
+  if (next === 'auto') localStorage.removeItem(THEME_STORAGE);
+  else localStorage.setItem(THEME_STORAGE, next);
+  applyTheme(next);
+  return next;
+}
+applyTheme(getThemePref());
 const usd = (q) => '$' + (Number(q || 0) / QUOTA_PER_USD).toFixed(4);
 const num = (s) => { const n = Number(s); return Number.isFinite(n) ? n : 0; };
 const ts = (t) => (!t || t < 0) ? '—' : new Date(t * 1000).toLocaleString('zh-CN', { hour12: false });
@@ -195,7 +581,7 @@ async function api(path, opts = {}) {
   }
   let json;
   try { json = await res.json(); } catch { json = { success: false, message: 'HTTP ' + res.status }; }
-  if (!json.success) throw new Error(json.message || 'HTTP ' + res.status);
+  if (!json?.success) throw Object.assign(new Error(json?.message || 'HTTP ' + res.status), { status: res.status });
   return json.data;
 }
 
@@ -255,7 +641,7 @@ function watchBuild() {
 
 async function boot() {
   state.status = await api('/status').catch(() => null);
-  if (!state.status) { app.innerHTML = '<div class="center"><p>无法连接到服务</p></div>'; return; }
+  if (!state.status) { app.innerHTML = '<div class="center"><div class="state-box err"><strong>无法连接到网关服务</strong><span class="muted">请确认 Worker 正在运行或稍后重试。</span><button type="button" onclick="location.reload()">重新加载</button></div></div>'; return; }
   if (await guardBuild(state.status.spa_build)) return; // 页面过期：重载中/已提示，别拿旧逻辑跑
   watchBuild();
   if (!localStorage.getItem(KEY_STORAGE)) return showUnlock();
@@ -273,10 +659,10 @@ function showUnlock() {
   stopAutoRefresh();
   if (document.getElementById('adminKey')) return;
   app.replaceChildren($(`<div class="center"><div class="card auth">
-    <h2>${esc(state.status?.system_name || 'One API')}</h2>
-    <p class="muted">个人专用网关，输入管理令牌解锁。</p>
-    <label>管理令牌（ADMIN_KEY）</label><input id="adminKey" type="password" autocomplete="current-password">
-    <div style="margin-top:14px"><button class="primary" id="unlock" style="width:100%">解锁</button></div>
+    <h1>${esc(state.status?.system_name || 'One API')}</h1>
+    <p class="muted" style="margin:0 0 14px">个人专用 API 聚合网关，输入管理令牌进入运维工作台。</p>
+    <label for="adminKey">管理令牌（ADMIN_KEY）</label><input id="adminKey" type="password" autocomplete="current-password" placeholder="粘贴管理令牌">
+    <div style="margin-top:14px"><button class="primary" id="unlock" style="width:100%">解锁工作台</button></div>
   </div></div>`));
   const input = document.getElementById('adminKey');
   const submit = async () => {
@@ -309,32 +695,71 @@ const PAGES = {
   settings: ['设置', pageSettings],
 };
 
+const NAV_GROUPS = [
+  ['监控', ['dashboard', 'health', 'logs']],
+  ['路由与访问', ['channels', 'tokens', 'aliases']],
+  ['计费与定价', ['pricing', 'billing']],
+  ['运维工具', ['terminal', 'settings']],
+];
+
 function render() {
   stopAutoRefresh();
-  const tabs = Object.entries(PAGES)
-    .map(([key, cfg]) => `<button data-page="${key}" class="${state.page === key ? 'active' : ''}">${esc(cfg[0])}</button>`)
-    .join('');
+  const theme = getThemePref();
+  const navHtml = NAV_GROUPS.map(([label, keys]) => `<div class="nav-group"><div class="nav-group-label">${esc(label)}</div>${
+    keys.map((key) => `<button type="button" data-page="${key}" class="${state.page === key ? 'active' : ''}"${state.page === key ? ' aria-current="page"' : ''}>${esc(PAGES[key][0])}</button>`).join('')
+  }</div>`).join('');
 
-  app.replaceChildren(
-    $(`<header>
-        <h1>${esc(state.status.system_name)}</h1>
-        <nav>${tabs}</nav>
-        <span class="muted">已解锁</span>
-        <button id="lock">锁定</button>
-      </header>`),
-    $('<div class="wrap" id="view"><p class="muted">加载中…</p></div>'),
-  );
+  app.replaceChildren($(`<div class="shell">
+    <aside class="sidebar">
+      <div class="side-top">
+        <div class="brand">
+          <div class="brand-title" title="${esc(state.status.system_name)}">${esc(state.status.system_name)}</div>
+          <span class="brand-state">已解锁</span>
+        </div>
+        <div class="side-top-actions">
+          <button type="button" class="btn-sm ghost" data-theme-toggle aria-label="${esc(THEME_LABELS[theme])}" title="${esc(THEME_LABELS[theme])}">${esc(THEME_SHORT[theme])}</button>
+          <button type="button" class="btn-sm" data-lock-btn>锁定</button>
+        </div>
+      </div>
+      <nav class="side-nav" aria-label="后台导航">${navHtml}</nav>
+      <div class="side-foot">
+        <div class="side-foot-row">
+          <button type="button" data-theme-toggle aria-label="${esc(THEME_LABELS[theme])}" title="${esc(THEME_LABELS[theme])}">${esc(THEME_LABELS[theme])}</button>
+        </div>
+        <div class="side-foot-row">
+          <button type="button" id="lock" data-lock-btn>锁定工作台</button>
+        </div>
+      </div>
+    </aside>
+    <div class="main-col">
+      <div class="wrap" id="view"><div class="state-box"><span class="spin"></span><span>加载中…</span></div></div>
+    </div>
+  </div>`));
 
   app.querySelectorAll('nav button').forEach((b) => (b.onclick = () => { state.page = b.dataset.page; render(); }));
-  document.getElementById('lock').onclick = () => {
+  app.querySelector('nav button.active')?.scrollIntoView?.({ inline: 'nearest', block: 'nearest' });
+  app.querySelectorAll('[data-theme-toggle]').forEach((b) => (b.onclick = () => {
+    const next = cycleTheme();
+    app.querySelectorAll('[data-theme-toggle]').forEach((el) => {
+      const compact = el.classList.contains('btn-sm');
+      el.textContent = compact ? THEME_SHORT[next] : THEME_LABELS[next];
+      el.setAttribute('aria-label', THEME_LABELS[next]);
+      el.setAttribute('title', THEME_LABELS[next]);
+    });
+  }));
+  app.querySelectorAll('[data-lock-btn]').forEach((b) => (b.onclick = () => {
     localStorage.removeItem(KEY_STORAGE);
     state.owner = null;
     toast('已锁定', 'ok');
     showUnlock();
-  };
+  }));
 
   const fn = (PAGES[state.page] || PAGES.dashboard)[1];
-  fn(document.getElementById('view')).catch((e) => toast(e.message, 'err'));
+  fn(document.getElementById('view')).catch((e) => {
+    const view = document.getElementById('view');
+    if (view) view.replaceChildren($(`<div class="state-box err"><strong>页面加载失败</strong><span>${esc(e.message || String(e))}</span><button type="button" onclick="render()">重试</button></div>`));
+    toast(e.message, 'err');
+  });
 }
 
 // 极简 hash 路由：#页签 直接跳页；#pricing?q=模型名 会在价格页自动填过滤框。
@@ -354,18 +779,22 @@ window.addEventListener('hashchange', () => {
   render();
 });
 
-function table(cols, rows, renderRow) {
-  return `<div class="scroll"><table><thead><tr>${cols.map((c) => `<th>${esc(c)}</th>`).join('')}</tr></thead>
-    <tbody>${rows.length ? rows.map(renderRow).join('') : `<tr><td colspan="${cols.length}" class="muted">暂无数据</td></tr>`}</tbody></table></div>`;
+function table(cols, rows, renderRow, opts = {}) {
+  const numCols = new Set(opts.numCols || []);
+  const emptyText = opts.emptyText || '暂无数据';
+  return `<div class="scroll"><table><thead><tr>${cols.map((c, i) => `<th${numCols.has(i) ? ' class="num"' : ''}>${esc(c)}</th>`).join('')}</tr></thead>
+    <tbody>${rows.length ? rows.map(renderRow).join('') : `<tr><td colspan="${cols.length}" class="empty-cell">${esc(emptyText)}</td></tr>`}</tbody></table></div>`;
 }
 
 function dialog(title, innerHTML, onSave, okLabel = '保存') {
-  const dlg = $(`<dialog><div class="dlg-body"><h2 style="margin-top:0">${esc(title)}</h2>${innerHTML}</div>
-    <div class="dlg-foot"><button data-x>取消</button><button class="primary" data-ok>${esc(okLabel)}</button></div></dialog>`);
+  const dlg = $(`<dialog><div class="dlg-head"><h2>${esc(title)}</h2><button type="button" class="dlg-close" data-close aria-label="关闭">×</button></div>
+    <div class="dlg-body">${innerHTML}</div>
+    <div class="dlg-foot"><button type="button" data-x>取消</button><button type="button" class="primary" data-ok>${esc(okLabel)}</button></div></dialog>`);
   document.body.append(dlg);
   dlg.showModal();
   const close = () => { dlg.close(); dlg.remove(); };
   dlg.querySelector('[data-x]').onclick = close;
+  dlg.querySelector('[data-close]').onclick = () => dlg.querySelector('[data-x]').click();
   dlg.querySelector('[data-ok]').onclick = async (e) => {
     e.target.disabled = true;
     try { if (await onSave(dlg) !== false) close(); } catch (err) { toast(err.message, 'err'); }
@@ -403,58 +832,213 @@ function autoRefresh(fn) {
 
 // ---------------------------------------------------------------- 总览
 
-async function pageDashboard(view) {
-  await loadDashboard(view);
-  autoRefresh(() => loadDashboard(view));
+const DASHBOARD_RANGES = { '1h': ['最近 1 小时', '5 分钟'], '24h': ['最近 24 小时', '1 小时'], '7d': ['最近 7 天', '6 小时'] };
+const DASHBOARD_METRICS = { quota: '消费', count: '已结算请求', tokens: 'Token' };
+const dashboardInteger = new Intl.NumberFormat('zh-CN');
+const dashboardSpend = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: 4, maximumFractionDigits: 6 });
+const dashboardAmount = (metric, value) => metric === 'quota' ? dashboardSpend.format(value / QUOTA_PER_USD) : dashboardInteger.format(value);
+const dashboardCompact = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 });
+const dashboardAxisUSD = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: 2, maximumFractionDigits: 6 });
+const dashboardAxis = (metric, value) => {
+  const y = metric === 'quota' ? value / QUOTA_PER_USD : value;
+  if (y >= 1000) return (metric === 'quota' ? '$' : '') + dashboardCompact.format(y);
+  return metric === 'quota' ? dashboardAxisUSD.format(y) : dashboardInteger.format(y);
+};
+const dashboardHour = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+const dashboardDay = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric' });
+
+// @dashboard-series-begin —— 时间点和模型表使用同一份结算数据；缺少的时间段按零处理。
+const dashboardEmpty = () => ({ quota: 0, count: 0, prompt: 0, completion: 0, tokens: 0 });
+function dashboardSeries(d) {
+  const length = Math.ceil((d.end - d.start) / d.step);
+  if (!Array.isArray(d.rows) || !Number.isInteger(length) || length < 1 || length > 28) throw new Error('总览时间范围无效，请更新重试');
+  const buckets = Array.from({ length }, dashboardEmpty);
+  const models = new Map();
+  const totals = dashboardEmpty();
+  for (const row of d.rows) {
+    if (!Number.isInteger(row.bucket) || row.bucket < 0 || row.bucket >= length) continue;
+    const name = String(row.model_name ?? '');
+    const model = models.get(name) ?? dashboardEmpty();
+    models.set(name, model);
+    for (const target of [buckets[row.bucket], model, totals]) {
+      target.quota += row.quota;
+      target.count += row.count;
+      target.prompt += row.prompt_tokens;
+      target.completion += row.completion_tokens;
+      target.tokens += row.prompt_tokens + row.completion_tokens;
+    }
+  }
+  return { buckets, totals, models: [...models].sort((a, b) => b[1].quota - a[1].quota || b[1].count - a[1].count || a[0].localeCompare(b[0])) };
+}
+function dashboardPlot(buckets, metric, d) {
+  const values = buckets.map(bucket => bucket[metric]);
+  const peak = Math.max(0, ...values);
+  const step = Math.max(1, 10 ** Math.floor(Math.log10(Math.max(peak / 4, 1))));
+  const top = Math.ceil(Math.max(peak, 4) / (step * 4)) * step * 4;
+  const width = d.end - d.start;
+  const points = values.map((value, i) => {
+    const x = 100 * (i * d.step + Math.min(d.step, width - i * d.step) / 2) / width;
+    return `${x.toFixed(3)},${(100 - value * 100 / top).toFixed(3)}`;
+  });
+  // 各统计区间的中心用于绘图；首尾水平延伸至真实的范围边界。
+  points.unshift(`0,${points[0].split(',')[1]}`);
+  points.push(`100,${points.at(-1).split(',')[1]}`);
+  return { peak, top, points: points.join(' ') };
+}
+// @dashboard-series-end
+
+function dashboardChart(d, series, range, metric) {
+  const { top, peak, points } = dashboardPlot(series.buckets, metric, d);
+  const grid = [0, 1, 2, 3, 4].map(i => `<div class="overview-gridline" style="--position:${i * 25}%"><span>${dashboardAxis(metric, top * (4 - i) / 4)}</span></div>`).join('');
+  const format = range === '7d' ? dashboardDay : dashboardHour;
+  const times = [0, 25, 50, 75, 100].map(i => {
+    const date = new Date((d.start + (d.end - d.start) * i / 100) * 1000);
+    return `<time style="--position:${i}%" datetime="${date.toISOString()}">${format.format(date)}</time>`;
+  }).join('');
+  const summary = `${DASHBOARD_RANGES[range][0]}${DASHBOARD_METRICS[metric]}趋势，合计 ${dashboardAmount(metric, series.totals[metric])}，区间峰值 ${dashboardAmount(metric, peak)}`;
+  return `<figure class="overview-figure"><div role="img" aria-label="${esc(summary)}">
+    <div class="overview-graph overview-meta" aria-hidden="true">${grid}
+      <svg viewBox="0 0 100 100" preserveAspectRatio="none" focusable="false">
+        <polygon points="0,100 ${points} 100,100"></polygon><polyline points="${points}"></polyline>
+      </svg>
+    </div><div class="overview-times overview-meta" aria-hidden="true">${times}</div>
+    </div><figcaption class="overview-caption overview-meta">每 ${DASHBOARD_RANGES[range][1]}汇总 · 本地时间</figcaption></figure>`;
 }
 
-async function loadDashboard(view) {
-  // 计费横幅：拉取失败静默，不打扰总览。
-  const [d, billing] = await Promise.all([api('/dashboard'), api('/model-billing').catch(() => null)]);
-  const bun = billing?.totals?.unconfigured || 0;
-  const byModel = {};
-  for (const r of d.daily) {
-    byModel[r.model_name] = byModel[r.model_name] || { count: 0, quota: 0, pt: 0, ct: 0 };
-    byModel[r.model_name].count += r.count;
-    byModel[r.model_name].quota += r.quota;
-    byModel[r.model_name].pt += r.prompt_tokens;
-    byModel[r.model_name].ct += r.completion_tokens;
-  }
-  const models = Object.entries(byModel).sort((a, b) => b[1].quota - a[1].quota);
-  const max = Math.max(1, ...models.map(([, m]) => m.quota));
+async function pageDashboard(view) {
+  let range = '24h', metric = 'quota', data = null, series = null, request = null, refreshing = false;
+  const overview = $(`<main class="gateway-overview" aria-labelledby="overview-title">
+    <div class="overview-heading">
+      <div>
+        <h1 id="overview-title">网关总览</h1>
+        <p class="page-sub">查看账户余额、近期结算趋势与各模型消费分布。</p>
+      </div>
+      <div class="row"><span class="overview-meta overview-updated" data-updated role="status"></span><button type="button" data-refresh>更新</button></div>
+    </div>
+    <div class="card overview-warning" data-warning role="alert" hidden></div>
+    <section class="overview-accounts" aria-label="账户">
+      <div class="overview-account overview-balance">
+        <div><span class="overview-meta">账户余额</span><strong class="overview-value" data-balance>—</strong></div>
+        <button type="button" data-adjust>调整余额</button>
+      </div>
+      <div class="overview-account"><span class="overview-meta">累计消耗</span><strong class="overview-value" data-lifetime>—</strong></div>
+    </section>
+    <section class="card overview-trend-card" aria-labelledby="overview-trend">
+      <div class="overview-section-head">
+        <h2 id="overview-trend">用量趋势</h2>
+        <div class="overview-ranges" role="group" aria-label="时间范围">
+          ${Object.entries(DASHBOARD_RANGES).map(([key, [label]]) => `<button type="button" data-range="${key}" aria-label="${label} ${key}" aria-pressed="${key === range}">${key}</button>`).join('')}
+        </div>
+      </div>
+      <div class="overview-metrics" role="group" aria-label="趋势指标">
+        ${Object.entries(DASHBOARD_METRICS).map(([key, label]) => `<button type="button" class="overview-metric" data-metric="${key}" aria-pressed="${key === metric}"><span class="overview-meta">${label}</span><strong>—</strong></button>`).join('')}
+      </div>
+      <div class="overview-chart-status muted" data-chart-status role="status"></div>
+      <div data-chart></div>
+    </section>
+    <section class="card" aria-labelledby="overview-models">
+      <div class="overview-section-head"><h2 id="overview-models">模型用量</h2><span class="overview-meta" data-model-range></span></div>
+      <div class="overview-models" data-models></div>
+    </section>
+    <section class="card overview-connection" aria-label="接入方式">
+      <div class="overview-connection-info">
+        <h2>接入地址</h2>
+        <p class="muted">客户端 Base URL 填此地址，API Key 使用「令牌」页创建的 sk- 密钥。</p>
+      </div>
+      <code>${esc(location.origin)}/v1</code>
+    </section>
+  </main>`);
+  view.replaceChildren(overview);
+  const get = (selector) => overview.querySelector(selector);
+  const setAccount = (owner) => {
+    if (!owner) return;
+    get('[data-balance]').textContent = usd(owner.quota);
+    get('[data-lifetime]').textContent = usd(owner.used_quota);
+  };
+  const setChart = (message = '') => {
+    const empty = get('[data-chart-status]');
+    empty.hidden = !message;
+    empty.textContent = message;
+    get('[data-chart]').innerHTML = message ? '' : dashboardChart(data, series, range, metric);
+  };
+  const showUsage = (message = '') => {
+    for (const button of overview.querySelectorAll('[data-metric]')) {
+      const key = button.dataset.metric;
+      button.querySelector('strong').textContent = series ? dashboardAmount(key, series.totals[key]) : '—';
+    }
+    setChart(message || (!series.models.length ? '该时段暂无已结算请求。' : ''));
+    get('[data-model-range]').textContent = DASHBOARD_RANGES[range][0];
+    get('[data-models]').innerHTML = message ? '' : table(['模型', '已结算请求', '输入 Token', '输出 Token', '消费'], series.models, ([name, m]) => `<tr>
+      <td class="mono model-cell">${esc(name || '未标记模型')}</td><td class="num">${dashboardAmount('count', m.count)}</td><td class="num">${dashboardAmount('tokens', m.prompt)}</td><td class="num">${dashboardAmount('tokens', m.completion)}</td><td class="num">${dashboardAmount('quota', m.quota)}</td></tr>`);
+  };
+  const updateControls = (key, value) => {
+    for (const button of overview.querySelectorAll(`[data-${key}]`)) button.setAttribute('aria-pressed', String(button.dataset[key] === value));
+  };
+  const refresh = async ({ automatic = false, changedRange = false } = {}) => {
+    if (!overview.isConnected || (automatic && refreshing)) return;
+    request?.abort();
+    const current = new AbortController();
+    request = current;
+    refreshing = true;
+    const latest = () => overview.isConnected && request === current;
+    const updated = get('[data-updated]');
+    if (changedRange) { data = null; series = null; }
+    if (!series) showUsage('正在加载用量…');
+    if (!automatic) updated.textContent = '正在更新…';
 
-  view.replaceChildren($(`<div>
-    ${bun > 0 ? `<div class="card" style="border-color:var(--err);margin-bottom:12px;padding:10px 16px">
-      <span style="color:var(--err)">有 ${bun} 个模型没有配置价格${billing.strict_billing ? '，将拒绝请求' : ''}</span>
-      · <a href="#billing">去模型计费页</a></div>` : ''}
-    <div class="stats" style="margin-bottom:12px">
-      <div class="stat"><div class="k">余额</div><div class="v">${usd(d.self.quota)}</div></div>
-      <div class="stat"><div class="k">累计消耗</div><div class="v">${usd(d.self.used_quota)}</div></div>
-      <div class="stat"><div class="k">近 7 天请求</div><div class="v">${d.totals.requests}</div></div>
-      <div class="stat"><div class="k">近 7 天消耗</div><div class="v">${usd(d.totals.quota)}</div></div>
-    </div>
-    <div class="row" style="margin-bottom:16px"><button id="adjust">调整余额</button>
-      <span class="muted">余额来自 owner 账户，支持正负美元直接加减</span></div>
-    <div class="card"><h2>近 7 天模型用量</h2>
-      ${table(['模型', '请求数', '输入 tokens', '输出 tokens', '消耗', ''], models, ([name, m]) => `<tr>
-        <td class="mono">${esc(name)}</td><td>${m.count}</td><td>${m.pt}</td><td>${m.ct}</td><td>${usd(m.quota)}</td>
-        <td style="width:180px"><div class="bar"><i style="width:${(m.quota / max * 100).toFixed(1)}%"></i></div></td></tr>`)}
-    </div>
-    <div class="card"><h2>接入方式</h2>
-      <p class="muted">把你的客户端 Base URL 指向下面地址，API Key 使用「令牌」页创建的 sk- 开头密钥。</p>
-      <p class="mono">${esc(location.origin)}/v1</p>
-    </div>
-  </div>`));
+    // 计费提醒独立加载；失败不影响用量，也保留上次已确认的提醒。
+    api('/model-billing', { signal: current.signal }).then(billing => {
+      if (!latest()) return;
+      const count = num(billing?.totals?.unconfigured);
+      const warning = get('[data-warning]');
+      warning.hidden = count <= 0;
+      warning.innerHTML = count > 0 ? `有 ${count} 个模型没有配置价格${billing.strict_billing ? '，将拒绝请求' : ''}。<a href="#billing">去模型计费页</a>` : '';
+    }).catch(() => {});
 
-  document.getElementById('adjust').onclick = () => dialog('调整余额', `
-    <label>调整额（美元，正负均可，如 -5 或 10）</label><input id="delta" type="number" step="0.0001">`,
+    try {
+      const d = await api('/dashboard?range=' + range, { signal: current.signal });
+      if (!latest()) return;
+      series = dashboardSeries(d);
+      data = d;
+      if (state.owner) Object.assign(state.owner, d.self);
+      setAccount(d.self);
+      showUsage();
+      updated.textContent = `更新于 ${dashboardHour.format(new Date())}`;
+    } catch {
+      if (!latest()) return;
+      if (!series) showUsage('无法加载用量。请点「更新」重试。');
+      updated.textContent = series ? '更新失败，保留上次数据' : '更新失败';
+    } finally {
+      if (request === current) refreshing = false;
+    }
+  };
+
+  setAccount(state.owner);
+  get('[data-refresh]').onclick = () => refresh();
+  for (const button of overview.querySelectorAll('[data-range]')) button.onclick = () => {
+    if (range === button.dataset.range) return;
+    range = button.dataset.range;
+    updateControls('range', range);
+    refresh({ changedRange: true });
+  };
+  for (const button of overview.querySelectorAll('[data-metric]')) button.onclick = () => {
+    metric = button.dataset.metric;
+    updateControls('metric', metric);
+    if (series?.models.length) setChart();
+  };
+  get('[data-adjust]').onclick = () => dialog('调整余额', `
+    <label for="delta">调整额（美元，正负均可，如 -5 或 10）</label><input id="delta" type="number" step="0.0001">`,
     async (dlg) => {
       const n = Number(val(dlg, 'delta'));
       if (!Number.isFinite(n) || n === 0) throw new Error('请输入非零金额');
       const r = await api('/owner/adjust', { method: 'POST', body: { usd: n } });
       toast(`已调整，当前余额 $${Number(r.usd ?? 0).toFixed(4)}`, 'ok');
-      loadDashboard(view);
+      if (state.owner) state.owner.quota = r.balance;
+      if (overview.isConnected) get('[data-balance]').textContent = usd(r.balance);
+      refresh();
     });
+  autoRefresh(() => refresh({ automatic: true }));
+  await refresh();
 }
 
 // ---------------------------------------------------------------- 令牌
@@ -556,22 +1140,35 @@ function openTokenTest(token, channels) {
 
 async function loadTokens(view) {
   const [rows, chans] = await Promise.all([api('/tokens'), api('/channels')]);
-  const STATUS = { 1: ['启用', 'ok'], 2: ['已禁用', 'err'], 3: ['已过期', 'warn'], 4: ['额度耗尽', 'warn'] };
+  const STATUS = { 1: ['启用', 'ok'], 2: ['已禁用', 'neutral'], 3: ['已过期', 'warn'], 4: ['额度耗尽', 'err'] };
 
-  view.replaceChildren($(`<div class="card">
-    <div class="row" style="margin-bottom:12px"><h2 style="margin:0;flex:1">令牌</h2><button class="primary" id="new">新建令牌</button></div>
-    ${table(['ID', '名称', '密钥', '状态', '剩余额度', '已用', `过期时间（${tzOffset(new Date())}）`, '模型限制', '渠道ACL', '操作'], rows, (t) => {
-      const aclTag = t.channel_acl ? `<span class="tag" title="渠道 ACL">${t.channel_acl.mode === 'whitelist' ? '白' : '黑'}[${esc(t.channel_acl.channels.join(',') || '空')}]</span>` : '<span class="muted">不限</span>';
-      return `<tr>
-      <td>${t.id}</td><td>${esc(t.name)}</td>
-      <td><code>${esc(t.key_masked || (t.key ? 'sk-' + String(t.key).slice(0, 6) + '…' : 'sk-…'))}</code> <button data-copy="${t.id}">复制</button></td>
-      <td><span class="tag ${STATUS[t.status]?.[1] || ''}">${STATUS[t.status]?.[0] || t.status}</span></td>
-      <td>${t.unlimited_quota ? '<span class="tag">无限</span>' : usd(t.remain_quota)}</td>
-      <td>${usd(t.used_quota)}</td><td>${t.expired_time < 0 ? '永不' : ts(t.expired_time)}</td>
-      <td class="mono">${esc(t.models || '全部')}</td>
-      <td>${aclTag}</td>
-      <td style="white-space:nowrap"><button data-token-test="${t.id}">测试</button> <button data-edit="${t.id}">编辑</button> <button class="danger" data-del="${t.id}">删除</button></td></tr>`;
-    })}
+  view.replaceChildren($(`<div>
+    <div class="page-head">
+      <div class="page-head-main">
+        <h1>令牌管理</h1>
+        <p class="page-sub">管理客户端访问密钥、额度限制、过期时间与渠道 ACL；明文密钥仅在复制时写入剪贴板。</p>
+      </div>
+      <div class="page-actions">
+        <button class="primary" id="new">新建令牌</button>
+      </div>
+    </div>
+    <div class="card">
+      ${table(['ID', '名称', '密钥', '状态', '剩余额度', '已用', `过期时间（${tzOffset(new Date())}）`, '模型限制', '渠道 ACL', '操作'], rows, (t) => {
+        const aclTag = t.channel_acl ? `<span class="tag ${t.channel_acl.mode === 'whitelist' ? 'accent' : 'warn'}" title="渠道 ACL">${t.channel_acl.mode === 'whitelist' ? '白名单' : '黑名单'} [${esc(t.channel_acl.channels.join(',') || '空')}]</span>` : '<span class="muted">不限</span>';
+        const rowCls = t.status === 2 ? ' class="row-muted"' : t.status === 4 ? ' class="row-warn"' : '';
+        return `<tr${rowCls}>
+        <td><span class="id-chip">#${t.id}</span></td>
+        <td style="font-weight:550">${esc(t.name)}</td>
+        <td style="white-space:nowrap"><code>${esc(t.key_masked || (t.key ? 'sk-' + String(t.key).slice(0, 6) + '…' : 'sk-…'))}</code> <button type="button" class="btn-sm" data-copy="${t.id}">复制</button></td>
+        <td><span class="tag ${STATUS[t.status]?.[1] || 'neutral'}">${STATUS[t.status]?.[0] || t.status}</span></td>
+        <td class="num">${t.unlimited_quota ? '<span class="tag accent">无限</span>' : usd(t.remain_quota)}</td>
+        <td class="num">${usd(t.used_quota)}</td>
+        <td style="white-space:nowrap;font-size:12.5px">${t.expired_time < 0 ? '<span class="muted">永不</span>' : ts(t.expired_time)}</td>
+        <td class="mono model-cell">${esc(t.models || '全部')}</td>
+        <td>${aclTag}</td>
+        <td class="actions-cell"><div class="act-group"><button type="button" class="btn-sm" data-token-test="${t.id}">测试</button><button type="button" class="btn-sm" data-edit="${t.id}">编辑</button><button type="button" class="btn-sm danger" data-del="${t.id}">删除</button></div></td></tr>`;
+      }, { numCols: [4, 5], emptyText: '暂无令牌，点击右上角「新建令牌」创建。' })}
+    </div>
   </div>`));
 
   view.querySelectorAll('[data-copy]').forEach((b) => (b.onclick = () => copyTokenKey(Number(b.dataset.copy), b)));
@@ -743,6 +1340,52 @@ const DECIMAL_PRICE = /^[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[-+]?\d+)?$/i;
 const isFixedPrice = (spec) => spec?.mode === 'request' || spec?.mode === 'image';
 const fixedPriceUnit = (mode) => mode === 'image' ? '张' : '次';
 const channelPriceModes = (isImage) => isImage ? ['request', 'image'] : ['token', 'request'];
+const PRICE_CURRENCIES = { USD: '美元', CNY: '人民币', EUR: '欧元', HKD: '港币', JPY: '日元' };
+const FX_FALLBACK = { rates: { USD: 1, CNY: 6.7, EUR: 0.94, HKD: 7.84, JPY: 163 }, source: 'static' };
+const USD_INPUT = { currency: 'USD', rate: 1 };
+function fxPrice(value, fx, toUsd = false) {
+  if (fx.currency === 'USD' || value == null || !DECIMAL_PRICE.test(String(value).trim())) return value;
+  const n = Number(value);
+  const amount = toUsd ? n / fx.rate : n * fx.rate;
+  return !Number.isFinite(amount) || (amount === 0 && n !== 0) ? (toUsd ? '1e999' : value) : amount;
+}
+function shownPrice(value, fx) {
+  const n = fxPrice(value, fx);
+  return n !== value && Number.isFinite(n) ? Number(n.toPrecision(15)) : n;
+}
+function readPriceInput(raw, current, fx) {
+  return raw.trim() === String(shownPrice(current, fx) ?? '').trim() ? current : fxPrice(raw, fx, true);
+}
+function fxPanel() {
+  return `<div class="fx-bar">
+    <label class="fx-field">价格币种 <select data-fx-currency disabled>${Object.entries(PRICE_CURRENCIES).map(([c, name]) => `<option value="${c}">${name} (${c})</option>`).join('')}</select></label>
+    <span class="fx-meta" data-fx-status aria-live="polite">正在查询参考汇率… · 保存为 USD</span>
+  </div>`;
+}
+function wirePriceCurrency(container, onChange) {
+  const select = container.querySelector?.('[data-fx-currency]');
+  const status = container.querySelector?.('[data-fx-status]');
+  if (!select || !status) return;
+  let quote = FX_FALLBACK;
+  const sync = () => {
+    const currency = Object.hasOwn(PRICE_CURRENCIES, select.value) ? select.value : 'USD';
+    const shown = currency === 'USD' ? 'CNY' : currency;
+    const source = quote.source === 'ecb' ? `欧洲央行 ${quote.date}` : quote.source === 'last_good' ? `上次有效汇率 ${quote.date}` : '静态兜底（估算）';
+    status.textContent = `1 USD ≈ ${quote.rates[shown]} ${shown} · ${source} · 保存为 USD`;
+    onChange({ currency, rate: quote.rates[currency] });
+  };
+  select.addEventListener('change', sync);
+  void (async () => {
+    try {
+      const data = await api('/pricing/exchange-rates');
+      if (['ecb', 'last_good', 'static'].includes(data?.source) && data?.rates?.USD === 1
+          && Object.keys(PRICE_CURRENCIES).every(c => Number.isFinite(data.rates[c]) && data.rates[c] > 0)) quote = data;
+    } catch { /* Offline or old server: keep the static quote. */ }
+    if (select.isConnected === false) return;
+    select.disabled = false;
+    sync();
+  })();
+}
 
 function priceDraft(spec, emptyMode = 'token') {
   return isFixedPrice(spec)
@@ -781,15 +1424,15 @@ function samePriceSpec(a, b) {
   if (isFixedPrice(a) || isFixedPrice(b)) return a.mode === b.mode && a.usd === b.usd;
   return TOKEN_PRICE_FIELDS.every(([f]) => tokenFieldValue(a[f]) === tokenFieldValue(b[f]));
 }
-function priceControls(draft, modes, model) {
+function priceControls(draft, modes, model, fx = USD_INPUT) {
   const name = model ? `${model} 的` : '';
   const options = modes.includes(draft.mode) ? modes : [...modes, draft.mode];
   const mode = `<select data-field="mode" aria-label="${esc(name)}计费单位">${options.map((m) => `<option value="${m}"${m === draft.mode ? ' selected' : ''}${modes.includes(m) ? '' : ' disabled'}>${PRICE_MODES[m]}${modes.includes(m) ? '' : '（不适用）'}</option>`).join('')}</select>`;
   const inputs = draft.mode === 'inherit' ? '' : !modes.includes(draft.mode)
     ? `<span class="muted">${priceSummary(draftPriceSpec(draft))}（不参与计费）</span>`
     : isFixedPrice(draft)
-      ? `<input data-field="${draft.mode}" type="text" inputmode="decimal" value="${esc(draft[draft.mode] ?? '')}" placeholder="USD / ${fixedPriceUnit(draft.mode)}" aria-label="${esc(name)}单价（USD / ${fixedPriceUnit(draft.mode)}）">`
-      : TOKEN_PRICE_FIELDS.map(([f, label]) => `<input type="text" class="mono" data-field="${f}" value="${esc(draft[f] ?? '')}" placeholder="${label}" aria-label="${esc(name)}${label}价（USD / 百万 Token）" title="${label}：USD / 百万 Token，数字或费率表达式">`).join('');
+      ? `<input data-field="${draft.mode}" type="text" inputmode="decimal" value="${esc(shownPrice(draft[draft.mode], fx) ?? '')}" placeholder="${fx.currency} / ${fixedPriceUnit(draft.mode)}" aria-label="${esc(name)}单价（${fx.currency} / ${fixedPriceUnit(draft.mode)}）">`
+      : TOKEN_PRICE_FIELDS.map(([f, label]) => `<input type="text" class="mono" data-field="${f}" value="${esc(shownPrice(draft[f], fx) ?? '')}" placeholder="${label}" aria-label="${esc(name)}${label}价（${fx.currency} / 百万 Token）" title="${label}：数字为 ${fx.currency} / 百万 Token；表达式始终为 USD">`).join('');
   return `<div class="price-controls">${mode}${inputs}</div>`;
 }
 function priceSummary(spec) {
@@ -1068,6 +1711,7 @@ function wireChannelPricing(dlg, ch = {}) {
   const legacyDrafts = dlg._imagePrices = new Map();
   let pairs = new Map();
   let legacy = {};
+  let fx = USD_INPUT;
   const isImage = () => val(dlg, 'type') === IMAGE_CHANNEL;
   const modes = () => ['inherit', ...channelPriceModes(isImage())];
   const setExample = () => {
@@ -1083,8 +1727,8 @@ function wireChannelPricing(dlg, ch = {}) {
     dlg.querySelectorAll('[data-non-image]').forEach((el) => { el.hidden = active; });
     dlg.querySelector('#fill').hidden = active;
     note.textContent = active
-      ? '选「继承」或留空：先用旧版按张价，再用全局生图价。已有 Token 价不参与生图计费。按次、按张为固定 USD 单价，不随尺寸或质量变化；0 表示免费。'
-      : '选「继承」或留空：使用全局价、内置价或兜底价。按 Token 填 USD / 百万 Token，可用费率表达式，缓存价可留空；按次只填固定 USD 单价。';
+      ? '选「继承」或留空：先用旧版按张价，再用全局生图价。已有 Token 价不参与生图计费。按次、按张为固定单价；旧版价格仍为 USD，0 表示免费。'
+      : '选「继承」或留空：使用全局价、内置价或兜底价。数字使用所选币种；费率表达式始终为 USD，缓存价可留空。';
     try { pairs = imageChannelModels(val(dlg, 'models'), pairsToModelMapping(val(dlg, 'model_mapping'))); }
     catch {
       rows.innerHTML = '<p class="muted" style="margin:0">修正模型重定向格式后，再设置单价。</p>';
@@ -1103,7 +1747,7 @@ function wireChannelPricing(dlg, ch = {}) {
       const draft = drafts.get(model) ?? priceDraft(null, 'inherit');
       const old = active && aliases && (legacyDrafts.has(model) || Object.hasOwn(legacy, model));
       return `<div class="channel-price-row" data-pcm="${esc(model)}"><code>${esc(model)}</code> ${mapped ? `<span class="muted">请求名：${esc(aliases.join('、'))}</span>` : !aliases ? '<span class="muted">不在当前上游模型列表</span>' : ''}
-        ${priceControls(draft, modes(), model)}${old ? legacyImagePriceRow(model, legacyDrafts.get(model) ?? String(legacy[model])) : ''}</div>`;
+        ${priceControls(draft, modes(), model, fx)}${old ? legacyImagePriceRow(model, legacyDrafts.get(model) ?? String(legacy[model])) : ''}</div>`;
     }).join('') || '<p class="muted" style="margin:0">先在「模型列表」添加模型。</p>';
   };
   rows.addEventListener('input', (event) => {
@@ -1114,7 +1758,8 @@ function wireChannelPricing(dlg, ch = {}) {
       target.closest('details').querySelector('summary').textContent = target.value.trim() ? `旧版按张价：$${target.value} / 张` : '旧版按张价（已清除，保存后生效）';
     } else if (target.dataset.field && target.dataset.field !== 'mode') {
       const rowModel = target.closest('[data-pcm]').dataset.pcm;
-      drafts.get(rowModel)[target.dataset.field] = target.value;
+      const draft = drafts.get(rowModel);
+      draft[target.dataset.field] = readPriceInput(target.value, draft[target.dataset.field], fx);
     }
     setExample();
   });
@@ -1126,13 +1771,14 @@ function wireChannelPricing(dlg, ch = {}) {
     const draft = drafts.get(model) ?? priceDraft(null, 'inherit');
     draft.mode = target.value;
     drafts.set(model, draft);
-    row.querySelector('.price-controls').outerHTML = priceControls(draft, modes(), model);
+    row.querySelector('.price-controls').outerHTML = priceControls(draft, modes(), model, fx);
     row.querySelector('[data-field="mode"]').focus();
     setExample();
   });
   dlg.querySelector('#type').addEventListener('change', refresh);
   for (const id of ['models', 'model_mapping', 'config']) dlg.querySelector('#' + id).addEventListener('input', refresh);
   refresh();
+  wirePriceCurrency(dlg, (next) => { fx = next; refresh(); });
 }
 function openImageTest(ch, models, refresh) {
   let busy = false;
@@ -1435,6 +2081,7 @@ async function openModelProbe(ch) {
 // @model-probe-ui-end
 
 // Separate filter values from tag text so even tags named "all" or "none" work.
+let channelStatusFilter = 'all';
 let channelTagFilter = 'all';
 function matchesChannelTag(tags, filter) {
   return filter === 'all' || (filter === 'none' ? tags.length === 0 : tags.some((tag) => 'tag:' + tag === filter));
@@ -1442,46 +2089,110 @@ function matchesChannelTag(tags, filter) {
 
 async function pageChannels(view) {
   const [rows, meta] = await Promise.all([api('/channels'), api('/channels/meta')]);
-  const STATUS = { 1: ['启用', 'ok'], 2: ['手动禁用', 'err'], 3: ['自动禁用', 'warn'] };
+  const STATUS = { 1: ['启用', 'ok'], 2: ['手动禁用', 'neutral'], 3: ['自动禁用', 'warn'] };
+  const enabledCount = rows.filter((ch) => ch.status === 1).length;
+  const autoDisabledCount = rows.filter((ch) => ch.status === 3).length;
+  const manualDisabledCount = rows.filter((ch) => ch.status === 2).length;
+  const statusPill = (key, label, count, extraClass = '') =>
+    `<button type="button" data-status-filter="${key}" aria-pressed="${channelStatusFilter === key}" class="${extraClass}">${label}<span class="cnt">${count}</span></button>`;
 
-  view.replaceChildren($(`<div class="card">
-    <div class="row" style="margin-bottom:12px"><h2 style="margin:0;flex:1">渠道</h2>
-      <span class="muted" id="channelCount" role="status"></span>
-      <select id="channelTag" aria-label="按渠道标签筛选" style="width:auto;max-width:48%">
-        <option value="all">全部标签</option><option value="none">未打标签</option>
-        ${[...new Set(rows.flatMap((ch) => parseTags(ch.tags)))].sort((a,b) => a.localeCompare(b)).map((tag) => `<option value="tag:${esc(tag)}">${esc(tag)}</option>`).join('')}
-      </select><button class="primary" id="new">新建渠道</button></div>
-    ${table(['ID', '名称', '类型', '状态', '优先级/权重', '标签', '模型', '已用', '响应', '操作'], rows, (ch) => `<tr data-channel-row="${ch.id}">
-      <td>${ch.id}</td><td>${esc(ch.name)}</td><td>${ch.type === IMAGE_CHANNEL ? '<span class="tag">OpenAI Images</span>' : esc(ch.type)}</td>
-      <td><span class="tag ${STATUS[ch.status]?.[1] || ''}">${STATUS[ch.status]?.[0] || ch.status}</span></td>
-      <td>${ch.priority} / ${ch.weight}</td>
-      <td>${parseTags(ch.tags).map((t2) => `<button class="tag" data-filter-tag="${esc(t2)}" title="按此标签筛选">${esc(t2)}</button>`).join(' ') || '<span class="muted">—</span>'}</td>
-      <td class="mono" style="max-width:260px;overflow:hidden;text-overflow:ellipsis">${esc(ch.models)}</td>
-      <td>${usd(ch.used_quota)}</td><td>${ch.response_time ? ch.response_time + 'ms' : '—'}</td>
-      <td style="white-space:nowrap"><button data-test="${ch.id}">测试</button>${ch.type === IMAGE_CHANNEL ? ` <button data-image-example="${ch.id}">调用示例</button>` : ''}${probeChannelVisible(ch.type) ? ` <button data-model-probe="${ch.id}">降智探针</button>` : ''} <button data-edit="${ch.id}">编辑</button> <button class="danger" data-del="${ch.id}">删除</button></td></tr>`) }
+  view.replaceChildren($(`<div>
+    <div class="page-head">
+      <div class="page-head-main">
+        <h1>渠道管理</h1>
+        <p class="page-sub">管理上游线路、启停状态、异常排查与连通性测试；点击标签可快捷筛选。</p>
+      </div>
+      <div class="page-actions">
+        <button class="primary" id="new">新建渠道</button>
+      </div>
+    </div>
+    ${autoDisabledCount > 0 ? `<div class="callout warn" role="status"><div><strong>▲ 当前有 ${autoDisabledCount} 个渠道处于自动禁用状态</strong><p class="muted">请检查上游响应或点「测试」确认恢复后再重新启用。</p></div><button type="button" class="btn-sm btn-warn" id="showAutoDisabled">只看异常渠道</button></div>` : ''}
+    <div class="card">
+      <div class="toolbar">
+        <div class="toolbar-left">
+          <div class="seg" role="group" aria-label="按渠道状态筛选">
+            ${statusPill('all', '全部', rows.length)}
+            ${statusPill('1', '● 启用', enabledCount)}
+            ${statusPill('3', '▲ 自动禁用', autoDisabledCount, autoDisabledCount > 0 ? 'has-warn' : '')}
+            ${statusPill('2', '○ 手动禁用', manualDisabledCount)}
+          </div>
+        </div>
+        <div class="toolbar-right">
+          <span class="muted" id="channelCount" role="status" style="font-size:12px;font-variant-numeric:tabular-nums"></span>
+          <select id="channelTag" aria-label="按渠道标签筛选" style="width:auto;min-width:128px;max-width:200px">
+            <option value="all">全部标签</option><option value="none">未打标签</option>
+            ${[...new Set(rows.flatMap((ch) => parseTags(ch.tags)))].sort((a,b) => a.localeCompare(b)).map((tag) => `<option value="tag:${esc(tag)}">${esc(tag)}</option>`).join('')}
+          </select>
+        </div>
+      </div>
+      ${table(['渠道', '类型', '状态', '优先级 / 权重', '标签', '模型', '已用', '响应', '操作'], rows, (ch) => {
+        const rowCls = ch.status === 3 ? ' class="row-warn"' : ch.status === 2 ? ' class="row-muted"' : '';
+        const toggleLabel = ch.status === 1 ? '停用' : '启用';
+        const toggleCls = ch.status === 1 ? 'btn-sm' : 'btn-sm btn-warn';
+        return `<tr data-channel-row="${ch.id}" data-channel-status="${ch.status}"${rowCls}>
+        <td><span class="channel-ref"><span class="channel-name">${esc(ch.name)}</span><span class="id-chip">#${ch.id}</span></span></td>
+        <td>${ch.type === IMAGE_CHANNEL ? '<span class="tag accent">OpenAI Images</span>' : `<span class="mono" style="font-size:12px">${esc(ch.type)}</span>`}</td>
+        <td><span class="tag ${STATUS[ch.status]?.[1] || 'neutral'}">${STATUS[ch.status]?.[0] || ch.status}</span></td>
+        <td class="num">${ch.priority} / ${ch.weight}</td>
+        <td><div style="display:flex;flex-wrap:wrap;gap:4px">${parseTags(ch.tags).map((t2) => `<button type="button" class="tag" data-filter-tag="${esc(t2)}" title="按此标签筛选">${esc(t2)}</button>`).join('') || '<span class="muted">—</span>'}</div></td>
+        <td class="mono model-cell" title="${esc(ch.models)}">${esc(ch.models)}</td>
+        <td class="num">${usd(ch.used_quota)}</td>
+        <td class="num">${ch.response_time ? ch.response_time + 'ms' : '—'}</td>
+        <td class="actions-cell"><div class="act-group"><button type="button" class="btn-sm" data-test="${ch.id}">测试</button><button type="button" class="${toggleCls}" data-toggle-status="${ch.id}">${toggleLabel}</button>${ch.type === IMAGE_CHANNEL ? ` <button type="button" class="btn-sm" data-image-example="${ch.id}">调用示例</button>` : ''}${probeChannelVisible(ch.type) ? ` <button data-model-probe="${ch.id}" type="button" class="btn-sm">降智探针</button>` : ''} <button type="button" class="btn-sm" data-edit="${ch.id}">编辑</button> <button type="button" class="btn-sm danger" data-del="${ch.id}">删除</button></div></td></tr>`;
+      }, { numCols: [3, 6, 7], emptyText: '暂无渠道，点击右上角「新建渠道」开始接入。' })}
+    </div>
   </div>`));
 
   const picker = view.querySelector('#channelTag');
   const channelRows = view.querySelectorAll('[data-channel-row]');
   const tagsById = new Map(rows.map((ch) => [String(ch.id), parseTags(ch.tags)]));
+  const statusButtons = view.querySelectorAll('[data-status-filter]');
   const applyFilter = () => {
     channelTagFilter = picker.value;
     let count = 0;
     for (const tr of channelRows) {
-      tr.hidden = !matchesChannelTag(tagsById.get(tr.dataset.channelRow), channelTagFilter);
+      const matchTag = matchesChannelTag(tagsById.get(tr.dataset.channelRow), channelTagFilter);
+      const matchStatus = channelStatusFilter === 'all' || tr.dataset.channelStatus === channelStatusFilter;
+      tr.hidden = !(matchTag && matchStatus);
       if (!tr.hidden) count++;
     }
-    view.querySelector('#channelCount').textContent = `${count} / ${rows.length} 个渠道`;
+    for (const btn of statusButtons) btn.setAttribute('aria-pressed', String(btn.dataset.statusFilter === channelStatusFilter));
+    view.querySelector('#channelCount').textContent = `显示 ${count} / ${rows.length} 个渠道`;
   };
   picker.value = channelTagFilter;
   if (!picker.value) picker.value = 'all';
   picker.onchange = applyFilter;
+  statusButtons.forEach((b) => (b.onclick = () => {
+    channelStatusFilter = b.dataset.statusFilter;
+    applyFilter();
+  }));
+  const showAutoBtn = view.querySelector('#showAutoDisabled');
+  if (showAutoBtn) showAutoBtn.onclick = () => {
+    channelStatusFilter = '3';
+    picker.value = 'all';
+    applyFilter();
+  };
   view.querySelectorAll('[data-filter-tag]').forEach((b) => (b.onclick = () => {
     const tag = 'tag:' + b.dataset.filterTag;
     picker.value = picker.value === tag ? 'all' : tag;
     applyFilter();
   }));
   applyFilter();
+
+  view.querySelectorAll('[data-toggle-status]').forEach((b) => (b.onclick = async () => {
+    const ch = rows.find((r) => r.id === Number(b.dataset.toggleStatus));
+    if (!ch) return;
+    const next = ch.status === 1 ? 2 : 1;
+    b.disabled = true;
+    try {
+      await api('/channels/' + ch.id, { method: 'PUT', body: { status: next } });
+      toast(next === 1 ? `渠道 #${ch.id} ${ch.name} 已启用` : `渠道 #${ch.id} ${ch.name} 已停用`, 'ok');
+      await pageChannels(view);
+    } catch (e) {
+      b.disabled = false;
+      toast(e.message || '状态更新失败', 'err');
+    }
+  }));
 
   const form = (ch = {}) => {
     // 模型重定向下拉选项：内置价表 ∪ 渠道模型 ∪ 既有映射键
@@ -1520,6 +2231,7 @@ async function pageChannels(view) {
     <section aria-labelledby="pcTitle" style="margin-top:12px">
       <h3 id="pcTitle" style="margin:0;font-size:14px">渠道价格覆盖</h3>
       <p id="pcHint" class="muted" style="margin:4px 0 6px"></p>
+      ${fxPanel()}
       <div id="pcRows" style="border:1px solid var(--border);border-radius:8px;padding:0 8px;max-height:300px;overflow:auto"></div>
     </section>
     <section id="imageBox" class="image-api" aria-label="生图调用示例" hidden>
@@ -1834,6 +2546,8 @@ async function loadPricing(view) {
   const builtIn = p.built_in || {};
   const loadedOverrides = p.global_overrides || {};
   const dp = p.default_price || {};
+  const defaultDraft = { in: dp.in ?? '', out: dp.out ?? '' };
+  let fx = USD_INPUT;
   const aliases = p.alias_prefixes || [];
 
   const modes = ['token', 'request', 'image'];
@@ -1852,61 +2566,79 @@ async function loadPricing(view) {
   const rowDirty = (r) => r.isNew || !samePriceSpec(draftPriceSpec(r), loadedPrice(r.name));
 
   view.replaceChildren($(`<div>
-    <div class="card">
-      <div class="row" style="margin-bottom:12px">
-        <h2 style="margin:0;flex:1">模型价格</h2>
-        <button id="editToggle">✏️ 编辑价格</button>
-        <button class="primary" id="addModel" style="display:none">＋ 新增模型</button>
-        <input id="q" placeholder="按模型名过滤…" style="width:200px">
-        <label style="margin:0"><input type="checkbox" id="coveredOnly" style="width:auto"> 仅看已覆盖</label>
+    <div class="page-head">
+      <div class="page-head-main">
+        <h1>价格配置</h1>
+        <p class="page-sub">管理全局模型覆盖价与未知模型兜底价；渠道覆盖价优先级更高。</p>
       </div>
-      <p class="muted" style="margin:0 0 6px">适用的渠道覆盖优先。生图没有按次或按张的渠道覆盖时，先用旧版按张价（如有），再用全局生图价。其他请求没有全局覆盖时，按内置价或兜底价计费。</p>
-      <p class="muted" style="margin:0 0 6px">按 Token 填美元 / 百万 Token；按次、按张都填固定美元单价（0 表示免费）。保存会替换全部全局覆盖；恢复默认或删除行会清除相应覆盖。</p>
-      <p class="muted" style="margin:0 0 10px">前缀别名：${aliases.length ? aliases.map((a) => `<code>${esc(a)}</code>`).join('、') + ' —— 请求的模型名命中前缀时先剥掉前缀再查表' : '无'}。
-      内部额度：1 美元 = ${p.quota_per_usd ?? QUOTA_PER_USD} quota。</p>
+      <div class="page-actions">
+        <button type="button" id="editToggle">编辑价格</button>
+        <button type="button" class="primary" id="addModel" style="display:none">＋ 新增模型</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="toolbar">
+        <div class="toolbar-left">
+          <input id="q" placeholder="按模型名过滤…" aria-label="按模型名过滤" style="width:220px">
+          <label class="check-inline"><input type="checkbox" id="coveredOnly"> 仅看已覆盖</label>
+        </div>
+        <div class="toolbar-right muted" style="font-size:12px">
+          内部额度：1 USD = ${p.quota_per_usd ?? QUOTA_PER_USD} quota
+        </div>
+      </div>
+      ${fxPanel()}
+      <p class="fx-unit-note">计价单位：<b>按 Token</b> 为所选币种 / 百万 Token（费率表达式始终按 USD / 百万 Token 求值）；<b>按次 / 按张</b> 为固定单价（0 表示免费）。${aliases.length ? `前缀别名：${aliases.map((a) => `<code>${esc(a)}</code>`).join('、')}（命中后先剥离再查表）。` : '当前无前缀别名。'} 保存会替换全部全局覆盖，恢复默认或删除行会清除对应覆盖。</p>
       <div id="tbl"></div>
     </div>
 
-    <div class="card"><h2>Token 兜底价（未知模型）</h2>
-      <div class="row">
-        <div><label for="dpIn" style="margin:0 0 4px">输入（USD / 百万 Token）</label><input id="dpIn" type="number" step="any" min="0" value="${esc(dp.in ?? '')}" style="width:140px"></div>
-        <div><label for="dpOut" style="margin:0 0 4px">输出（USD / 百万 Token）</label><input id="dpOut" type="number" step="any" min="0" value="${esc(dp.out ?? '')}" style="width:140px"></div>
-        <div style="align-self:flex-end"><button type="button" id="dpClear">清除兜底价（启用严格计费）</button></div>
+    <div class="card">
+      <div class="card-head">
+        <h2>Token 兜底价（未知模型）</h2>
+        <span class="tag neutral">不用于生图</span>
       </div>
-      <p class="muted" style="margin:8px 0 0">兜底价只支持 Token 常量，不用于生图。<b>留空或清除</b>会启用严格计费：查不到价的模型会被拒绝（503 model_price_not_configured）。</p>
+      <div class="row" style="align-items:flex-end">
+        <div><label for="dpIn" style="margin:0 0 4px">输入（所选币种 / 百万 Token，保存为 USD）</label><input id="dpIn" type="number" step="any" min="0" value="${esc(dp.in ?? '')}" style="width:180px"></div>
+        <div><label for="dpOut" style="margin:0 0 4px">输出（所选币种 / 百万 Token，保存为 USD）</label><input id="dpOut" type="number" step="any" min="0" value="${esc(dp.out ?? '')}" style="width:180px"></div>
+        <button type="button" id="dpClear">清除兜底价（启用严格计费）</button>
+      </div>
+      <p class="card-note">兜底价只支持 Token 常量。<b>留空或清除</b>将启用严格计费：未配置价格的模型请求会被拒绝（503 model_price_not_configured）。</p>
     </div>
 
-    <div class="card"><h2>Token 费率表达式（v2）</h2>
-      <p class="muted">按 Token 的各字段（in / out / cached_in / cache_write_5m / cache_write_1h）支持<b>数字常量</b>或<b>费率表达式</b>，单位为 USD / 百万 Token，每次请求逐字段求值。按次和按张只接受固定 USD 金额。</p>
-      <h2 style="margin-top:14px;font-size:13px">变量</h2>
-      ${table(['变量', '含义'], [
-        ['context', '本次请求的上下文长度（tokens）'],
-        ['len', '输入长度'],
-        ['n', '请求的 n 参数（候选数）'],
-      ], ([k, v]) => `<tr><td class="mono">${k}</td><td>${v}</td></tr>`)}
-      <h2 style="margin-top:14px;font-size:13px">探针函数</h2>
-      ${table(['函数', '说明'], [
-        ['param("名")', '读请求 body 里的参数值'],
-        ['header("名")', '读请求头的值'],
-        ['has("名")', '判断某个参数是否存在'],
-      ], ([k, v]) => `<tr><td class="mono">${esc(k)}</td><td>${esc(v)}</td></tr>`)}
-      <h2 style="margin-top:14px;font-size:13px">时间与数值函数</h2>
-      ${table(['函数', '说明'], [
-        ['hour("Asia/Shanghai") / minute / weekday / day / month', '当前时间的时 / 分 / 星期 / 日 / 月；时区参数可省，默认 UTC'],
-        ['min max abs ceil floor', '常规数学函数'],
-        ['tier("档名", 值)', '记录命中的档位，便于审计，不影响金额'],
-      ], ([k, v]) => `<tr><td class="mono">${esc(k)}</td><td>${esc(v)}</td></tr>`)}
-      <h2 style="margin-top:14px;font-size:13px">数值与运算符</h2>
-      <p class="mono" style="margin:4px 0 0">k / m 后缀（如 272k、1m）&nbsp;&nbsp;·&nbsp;&nbsp;+ - * / %&nbsp;&nbsp;·&nbsp;&nbsp;比较 &gt; &gt;= &lt; &lt;= == !=&nbsp;&nbsp;·&nbsp;&nbsp;三目 ? :&nbsp;&nbsp;·&nbsp;&nbsp;&amp;&amp; || 短路</p>
-      <h2 style="margin-top:14px;font-size:13px">示例</h2>
-      <p class="muted" style="margin:6px 0 2px">GPT-6 长上下文：上下文超 272k 时输入单价翻倍</p>
-      <p class="mono" style="margin:0 0 8px">"in": ${esc('"4*(context>272k?2:1)"')}</p>
-      <p class="muted" style="margin:0 0 2px">DeepSeek 谷时：北京时间 1-5 点输入单价打五折</p>
-      <p class="mono" style="margin:0">"in": ${esc('"0.3*(hour(\'Asia/Shanghai\')>=1&&hour(\'Asia/Shanghai\')<5?0.5:1)"')}</p>
-    </div>
+    <details class="card ref-details">
+      <summary>Token 费率表达式（v2）语法参考</summary>
+      <div class="ref-body">
+        <p class="muted" style="margin:0 0 10px">按 Token 的各字段（in / out / cached_in / cache_write_5m / cache_write_1h）支持<b>数字常量</b>或<b>费率表达式</b>，单位为 USD / 百万 Token，每次请求逐字段求值。按次和按张只接受固定 USD 金额。</p>
+        <h3 style="margin-top:12px">变量</h3>
+        ${table(['变量', '含义'], [
+          ['context', '本次请求的上下文长度（tokens）'],
+          ['len', '输入长度'],
+          ['n', '请求的 n 参数（候选数）'],
+        ], ([k, v]) => `<tr><td class="mono">${k}</td><td>${v}</td></tr>`)}
+        <h3 style="margin-top:14px">探针函数</h3>
+        ${table(['函数', '说明'], [
+          ['param("名")', '读请求 body 里的参数值'],
+          ['header("名")', '读请求头的值'],
+          ['has("名")', '判断某个参数是否存在'],
+        ], ([k, v]) => `<tr><td class="mono">${esc(k)}</td><td>${esc(v)}</td></tr>`)}
+        <h3 style="margin-top:14px">时间与数值函数</h3>
+        ${table(['函数', '说明'], [
+          ['hour("Asia/Shanghai") / minute / weekday / day / month', '当前时间的时 / 分 / 星期 / 日 / 月；时区参数可省，默认 UTC'],
+          ['min max abs ceil floor', '常规数学函数'],
+          ['tier("档名", 值)', '记录命中的档位，便于审计，不影响金额'],
+        ], ([k, v]) => `<tr><td class="mono">${esc(k)}</td><td>${esc(v)}</td></tr>`)}
+        <h3 style="margin-top:14px">数值与运算符</h3>
+        <p class="mono" style="margin:4px 0 0">k / m 后缀（如 272k、1m）  ·  + - * / %  ·  比较 &gt; &gt;= &lt; &lt;= == !=  ·  三目 ? :  ·  &amp;&amp; || 短路</p>
+        <h3 style="margin-top:14px">示例</h3>
+        <p class="muted" style="margin:6px 0 2px">长上下文：上下文超 272k 时输入单价翻倍</p>
+        <p class="mono" style="margin:0 0 8px;overflow-wrap:anywhere">"in": ${esc('"4*(context>272k?2:1)"')}</p>
+        <p class="muted" style="margin:0 0 2px">谷时定价：北京时间 1-5 点输入单价打五折</p>
+        <p class="mono" style="margin:0;overflow-wrap:anywhere">"in": ${esc('"0.3*(hour(\'Asia/Shanghai\')>=1&&hour(\'Asia/Shanghai\')<5?0.5:1)"')}</p>
+      </div>
+    </details>
 
-    <div class="row" style="position:sticky;bottom:0;background:var(--bg);padding:10px 0;z-index:5">
-      <button class="primary" id="saveAll">保存全部</button>
+    <div class="save-bar" id="saveBar">
+      <button type="button" class="primary" id="saveAll">保存全部</button>
       <span id="saveHint" class="muted"></span>
     </div>
   </div>`));
@@ -1915,14 +2647,16 @@ async function loadPricing(view) {
   const saveHint = document.getElementById('saveHint');
 
   /*
-   * 只读为默认态：价格表是「展示+审计」面，点「✏️ 编辑价格」才解锁输入与增删。
+   * 只读为默认态：价格表是「展示+审计」面，点「编辑价格」才解锁输入与增删。
    * 防误触——看价格的人大多数并不想改价。
    */
   let editMode = false;
   const syncEditMode = () => {
-    document.getElementById('editToggle').textContent = editMode ? '✅ 完成编辑' : '✏️ 编辑价格';
+    document.getElementById('editToggle').textContent = editMode ? '退出编辑' : '编辑价格';
     document.getElementById('addModel').style.display = editMode ? '' : 'none';
     document.getElementById('saveAll').style.display = editMode ? '' : 'none';
+    const bar = document.getElementById('saveBar');
+    if (bar) bar.hidden = !editMode;
     for (const id of ['dpIn', 'dpOut', 'dpClear']) document.getElementById(id).disabled = !editMode;
   };
   syncEditMode();
@@ -1942,26 +2676,26 @@ async function loadPricing(view) {
 
   const rowHtml = (r, i) => {
     const overriding = isOverriding(r);
-    const tag = r.isNew ? '<span class="tag" style="color:var(--accent)">新增</span>'
-      : overriding ? '<span class="tag warn">已覆盖</span>' : '<span class="tag">内置</span>';
-    const dot = rowDirty(r) ? `<span class="dot" style="color:var(--accent)" title="未保存的修改">· </span>` : '';
+    const tag = r.isNew ? '<span class="tag accent">新增</span>'
+      : overriding ? '<span class="tag warn">已覆盖</span>' : '<span class="tag neutral">内置</span>';
+    const dot = rowDirty(r) ? `<span class="dot" style="color:var(--accent);font-weight:700" title="未保存的修改">● </span>` : '';
     const nameCell = !editMode
       ? `<span class="mono">${esc(r.name)}</span>`
       : r.isNew
         ? `<input data-field="name" class="mono" value="${esc(r.name)}" placeholder="新模型名">`
         : `<span class="mono">${esc(r.name)}</span>`;
     const priceCell = editMode
-      ? `${priceControls(r, modes, r.name)}${r.err ? `<div style="color:var(--err);font-size:12px;margin-top:4px">${esc(r.err)}</div>` : ''}`
+      ? `${priceControls(r, modes, r.name, fx)}${r.err ? `<div style="color:var(--err);font-size:12px;margin-top:4px">${esc(r.err)}</div>` : ''}`
       : priceSummary(draftPriceSpec(r));
     const act = !editMode ? '<span class="muted">—</span>'
       : basePrice(r.name)
-        ? (overriding ? `<button data-act="restore" data-idx="${i}">恢复默认</button>` : '<span class="muted">—</span>')
-        : `<button class="danger" data-act="delrow" data-idx="${i}">删除行</button>`;
+        ? (overriding ? `<button type="button" class="btn-sm" data-act="restore" data-idx="${i}">恢复默认</button>` : '<span class="muted">—</span>')
+        : `<button type="button" class="btn-sm danger" data-act="delrow" data-idx="${i}">删除行</button>`;
     return `<tr data-idx="${i}">
-      <td>${dot}${nameCell}</td>
-      <td>${priceCell}</td>
+      <td class="model-cell">${dot}${nameCell}</td>
+      <td style="min-width:260px;overflow-wrap:anywhere">${priceCell}</td>
       <td>${tag}</td>
-      <td style="white-space:nowrap">${act}</td></tr>`;
+      <td class="actions-cell">${act}</td></tr>`;
   };
 
   const renderRows = () => {
@@ -1969,8 +2703,8 @@ async function loadPricing(view) {
     const shown = rows.map((r, i) => ({ r, i }))
       .filter(({ r }) => r.isNew || ((!filter.coveredOnly || isOverriding(r)) && (!q || r.name.toLowerCase().includes(q))));
     tbl.innerHTML = `<div class="scroll"><table><thead><tr>
-        <th>模型</th><th style="min-width:240px">计费单位与价格</th><th style="width:86px">状态</th><th style="width:110px">操作</th></tr></thead>
-      <tbody>${shown.length ? shown.map(({ r, i }) => rowHtml(r, i)).join('') : '<tr><td colspan="4" class="muted">无匹配行</td></tr>'}</tbody></table></div>`;
+        <th>模型</th><th style="min-width:260px">计费单位与价格</th><th style="width:94px">来源</th><th style="width:108px">操作</th></tr></thead>
+      <tbody>${shown.length ? shown.map(({ r, i }) => rowHtml(r, i)).join('') : '<tr><td colspan="4" class="empty-cell">无匹配模型价格</td></tr>'}</tbody></table></div>`;
     saveHint.textContent = `共 ${rows.length} 个模型，${rows.filter(rowDirty).length} 行未保存`;
   };
 
@@ -1992,7 +2726,7 @@ async function loadPricing(view) {
     const tr = e.target.closest('tr');
     const r = rows[Number(tr?.dataset.idx)];
     if (!r) return;
-    r[field] = e.target.value;
+    r[field] = field === 'name' ? e.target.value : readPriceInput(e.target.value, r[field], fx);
     r.err = '';
     refreshDot(tr, r);
     saveHint.textContent = `共 ${rows.length} 个模型，${rows.filter(rowDirty).length} 行未保存`;
@@ -2028,10 +2762,23 @@ async function loadPricing(view) {
   document.getElementById('coveredOnly').onchange = (e) => { filter.coveredOnly = e.target.checked; renderRows(); };
 
   document.getElementById('dpClear').onclick = () => {
+    defaultDraft.in = defaultDraft.out = '';
     document.getElementById('dpIn').value = '';
     document.getElementById('dpOut').value = '';
     toast('已清除兜底价，点「保存全部」后生效（严格计费）', 'ok');
   };
+
+  for (const [id, field] of [['dpIn', 'in'], ['dpOut', 'out']]) {
+    document.getElementById(id).addEventListener('input', (e) => {
+      defaultDraft[field] = readPriceInput(e.target.value, defaultDraft[field], fx);
+    });
+  }
+  wirePriceCurrency(view, (next) => {
+    fx = next;
+    document.getElementById('dpIn').value = shownPrice(defaultDraft.in, fx) ?? '';
+    document.getElementById('dpOut').value = shownPrice(defaultDraft.out, fx) ?? '';
+    renderRows();
+  });
 
   document.getElementById('saveAll').onclick = async () => {
     const overrides = Object.create(null);
@@ -2048,12 +2795,12 @@ async function loadPricing(view) {
       // 整包替换：与内置值相同的行不进 overrides（「恢复默认」清除覆盖）。
       if (!samePriceSpec(spec, basePrice(name))) overrides[name] = spec;
     }
-    const dpIn = document.getElementById('dpIn').value.trim();
-    const dpOut = document.getElementById('dpOut').value.trim();
+    const dpIn = String(defaultDraft.in).trim();
+    const dpOut = String(defaultDraft.out).trim();
     let default_price = null; // 都留空 = 严格计费
     if (dpIn !== '' || dpOut !== '') {
       const a = Number(dpIn), b = Number(dpOut);
-      if (dpIn === '' || dpOut === '' || !Number.isFinite(a) || !Number.isFinite(b) || a < 0 || b < 0) {
+      if (!DECIMAL_PRICE.test(dpIn) || !DECIMAL_PRICE.test(dpOut) || !Number.isFinite(a) || !Number.isFinite(b) || a < 0 || b < 0) {
         renderRows();
         toast('兜底价需同时填输入/输出两个非负数字，或都留空（严格计费）', 'err');
         return;
@@ -2144,30 +2891,45 @@ async function loadModelBilling(view) {
   };
 
   view.replaceChildren($(`<div>
-    <div class="stats" style="margin-bottom:16px">
-      <div class="stat"><div class="k">模型数</div><div class="v">${totals.models ?? 0}</div></div>
-      <div class="stat"><div class="k">未配置价格</div><div class="v"${unconf > 0 ? ' style="color:var(--err)"' : ''}>${unconf}</div></div>
-      <div class="stat"><div class="k">近 7 天请求</div><div class="v">${fmtNum(totals.requests)}</div></div>
-      <div class="stat"><div class="k">近 7 天消费</div><div class="v">${fmtCost(totals.cost_usd)}</div></div>
+    <div class="page-head">
+      <div class="page-head-main">
+        <h1>模型计费</h1>
+        <p class="page-sub">核对各模型的有效价格来源、未配置告警与近 ${d.window_days ?? 7} 天实际消费。</p>
+      </div>
+      <div class="page-actions">
+        <button type="button" id="brefresh">刷新</button>
+      </div>
     </div>
 
-    ${unconf > 0 ? `<div class="card" style="border-color:var(--err)">
-      <h2 style="color:var(--err)">有 ${unconf} 个模型没有配置价格</h2>
-      <p class="muted" style="margin:0 0 6px">${d.strict_billing
-        ? '严格计费已启用，没有默认价：这些模型的请求会被拒绝，用户会收到「未配置价格」(model_price_not_configured) 的错误。'
-        : `Token 兜底价为 ${priceSummary(fb)}；生图必须设置适用的按次或按张价格。`}</p>
-      <p class="muted" style="margin:0">处理：点「修改价格」设置全局覆盖，或在渠道页设置覆盖、重定向到已定价的上游模型。</p>
+    <div class="stats">
+      <div class="stat"><div class="k">模型数</div><div class="v">${totals.models ?? 0}</div></div>
+      <div class="stat"><div class="k">未配置价格</div><div class="v${unconf > 0 ? ' is-err' : ''}">${unconf}</div></div>
+      <div class="stat"><div class="k">近 ${d.window_days ?? 7} 天请求</div><div class="v">${fmtNum(totals.requests)}</div></div>
+      <div class="stat"><div class="k">近 ${d.window_days ?? 7} 天消费</div><div class="v">${fmtCost(totals.cost_usd)}</div></div>
+    </div>
+
+    ${unconf > 0 ? `<div class="callout err" role="alert">
+      <div>
+        <h2>■ 有 ${unconf} 个模型没有配置价格</h2>
+        <p class="muted" style="margin-bottom:4px">${d.strict_billing
+          ? '严格计费已启用，没有默认价：这些模型的请求会被拒绝，用户会收到「未配置价格」(model_price_not_configured) 错误。'
+          : `Token 兜底价为 ${priceSummary(fb)}；生图必须设置适用的按次或按张价格。`}</p>
+        <p class="muted">处理：点对应行「详情 → 修改价格」设置全局覆盖，或在渠道页设置覆盖 / 重定向到已定价的上游模型。</p>
+      </div>
     </div>` : ''}
 
     <div class="card">
-      <div class="row" style="margin-bottom:12px">
-        <h2 style="margin:0;flex:1">模型计费（近 ${d.window_days ?? 7} 天）</h2>
-        <input id="bq" placeholder="按模型名过滤…" style="width:200px">
-        ${hasUnconf ? `<label style="margin:0"><input type="checkbox" id="bunconf" style="width:auto"${billingFilter.unconfOnly ? ' checked' : ''}> 只看未配置</label>` : ''}
-        <button id="brefresh">刷新</button>
+      <div class="toolbar">
+        <div class="toolbar-left">
+          <input id="bq" placeholder="按模型名过滤…" aria-label="按模型名过滤" style="width:220px">
+          ${hasUnconf ? `<label class="check-inline"><input type="checkbox" id="bunconf"${billingFilter.unconfOnly ? ' checked' : ''}> 只看未配置</label>` : ''}
+        </div>
+        <div class="toolbar-right muted" style="font-size:12px">
+          排序：未配置优先、花费降序
+        </div>
       </div>
       <div id="btbl"></div>
-      <p class="muted" style="margin:10px 0 0">计费版本 <span class="mono">${esc(d.current_pricing_version || '—')}</span> · 生成于 ${fmtDateTime(d.generated_at)} · 排序：未配置在前、花费降序${d.billing_meta_available ? '' : ' · <b>部分模型缺少计费元数据</b>'}。</p>
+      <p class="card-note">计费版本 <span class="mono">${esc(d.current_pricing_version || '—')}</span> · 生成于 ${fmtDateTime(d.generated_at)}${d.billing_meta_available ? '' : ' · <b>部分模型缺少计费元数据</b>'}。</p>
     </div>
   </div>`));
 
@@ -2175,15 +2937,15 @@ async function loadModelBilling(view) {
   const renderTable = () => {
     const q = billingFilter.q.trim().toLowerCase();
     const shown = models.filter((m) => (!billingFilter.unconfOnly || m.configured === false) && (!q || m.model.toLowerCase().includes(q)));
-    tbl.innerHTML = table(['模型', '状态', '计费单位与价格', '特殊规则', '7天请求', '7天消费', '来源', '操作'], shown, (m) => `<tr${m.configured ? '' : ' style="background:color-mix(in srgb, var(--err) 7%, transparent)"'}>
-      <td class="mono">${esc(m.model)}${m.active === false ? ' <span class="tag warn" title="近 7 天日志里出现，但没有启用渠道声明它">无启用渠道</span>' : ''}</td>
+    tbl.innerHTML = table(['模型', '状态', '计费单位与价格', '特殊规则', '7 天请求', '7 天消费', '来源', '操作'], shown, (m) => `<tr${m.configured ? '' : ' class="row-err"'}>
+      <td class="mono model-cell">${esc(m.model)}${m.active === false ? ' <span class="tag warn" title="近 7 天日志里出现，但没有启用渠道声明它">无启用渠道</span>' : ''}</td>
       <td>${statusTag(m)}</td>
-      <td style="max-width:480px;overflow-wrap:anywhere">${priceSummary(m.price)}${m.price_varies ? ' <span class="tag warn">各渠道不同</span>' : ''}</td>
-      <td class="muted" style="max-width:240px">${m.rules?.length ? esc(m.rules.join('、')) : '—'}</td>
-      <td>${fmtNum(m.usage?.requests)}</td>
-      <td>${fmtCost(m.usage?.cost_usd)}</td>
+      <td style="min-width:220px;max-width:420px;overflow-wrap:anywhere">${priceSummary(m.price)}${m.price_varies ? ' <span class="tag warn">各渠道不同</span>' : ''}</td>
+      <td class="muted" style="max-width:220px;overflow-wrap:anywhere">${m.rules?.length ? esc(m.rules.join('、')) : '—'}</td>
+      <td class="num">${fmtNum(m.usage?.requests)}</td>
+      <td class="num">${fmtCost(m.usage?.cost_usd)}</td>
       <td class="muted">${(m.sources || []).map((s) => BILLING_SRC[s] || s).join('、') || '—'}</td>
-      <td><button data-bd="${esc(m.model)}">详情</button></td></tr>`);
+      <td class="actions-cell"><button type="button" class="btn-sm" data-bd="${esc(m.model)}">详情</button></td></tr>`, { numCols: [4, 5], emptyText: '没有匹配的模型计费记录。' });
     tbl.querySelectorAll('[data-bd]').forEach((b) => (b.onclick = () => showDetail(models.find((m) => m.model === b.dataset.bd))));
   };
 
@@ -2235,97 +2997,299 @@ async function loadHealth(view) {
   const gaps = md.missing || [];
 
   view.replaceChildren($(`<div>
-    ${bun > 0 ? `<div class="card" style="border-color:var(--err);margin-bottom:16px;padding:10px 16px"><span style="color:var(--err)">${bun} 个模型未配置价格</span> · <a href="#billing">去处理</a></div>` : ''}
-    <div class="stats" style="margin-bottom:16px">
-      <div class="stat"><div class="k">整体</div><div class="v">${HEALTH_STATE[worst]?.[0] || worst}</div></div>
+    <div class="page-head">
+      <div class="page-head-main">
+        <h1>网关健康</h1>
+        <p class="page-sub">监控近 1 小时渠道可用性、近 24 小时模型表现、路由缺口与最近失败事件。</p>
+      </div>
+    </div>
+    ${bun > 0 ? `<div class="callout err" role="alert"><span><strong>■ ${bun} 个模型未配置价格</strong>，可能影响计费或触发 503 拒绝。</span><a href="#billing">前往处理</a></div>` : ''}
+    <div class="stats">
+      <div class="stat"><div class="k">整体状态</div><div class="v${worst === 'down' ? ' is-err' : worst === 'degraded' ? ' is-warn' : worst === 'ok' ? ' is-ok' : ''}">${HEALTH_STATE[worst]?.[0] || worst}</div></div>
       <div class="stat"><div class="k">近 1 小时请求</div><div class="v">${ch.channels.reduce((n, x) => n + x.requests, 0)}</div></div>
-      <div class="stat"><div class="k">近 1 小时失败</div><div class="v">${ch.channels.reduce((n, x) => n + x.failures, 0)}</div></div>
-      <div class="stat"><div class="k">路由缺口</div><div class="v">${gaps.length}</div></div>
+      <div class="stat"><div class="k">近 1 小时失败</div><div class="v${ch.channels.reduce((n, x) => n + x.failures, 0) > 0 ? ' is-err' : ''}">${ch.channels.reduce((n, x) => n + x.failures, 0)}</div></div>
+      <div class="stat"><div class="k">路由缺口</div><div class="v${gaps.length > 0 ? ' is-err' : ''}">${gaps.length}</div></div>
     </div>
 
-    ${gaps.length ? `<div class="card" style="border-color:var(--err)">
-      <h2 style="color:var(--err)">路由缺口：有请求指向了没有渠道的模型</h2>
-      <p class="muted">这些请求直接收到 503。<b>declared=0</b> 表示没有任何渠道声明过该模型（去渠道页把模型加进「模型」列表）；<b>declared&gt;0 而 enabled=0</b> 表示声明它的渠道都被禁用了。</p>
-      ${table(['模型', '次数', '最近一次', '声明/启用'], gaps, (g) => `<tr>
-        <td class="mono">${esc(g.model_name || '(空)')}</td>
-        <td>${g.n}</td><td>${ts(g.last_at)}</td>
-        <td>${g.declared} / ${g.enabled}</td></tr>`)}
+    ${gaps.length ? `<div class="card" style="border-color:color-mix(in srgb,var(--err) 40%,var(--border))">
+      <div class="card-head"><h2 style="color:var(--err)">■ 路由缺口：有请求指向了没有渠道的模型</h2></div>
+      <p class="muted" style="margin:0 0 10px">这些请求直接收到 503。<b>declared=0</b> 表示没有任何渠道声明过该模型（去渠道页添加到「模型」列表）；<b>declared&gt;0 而 enabled=0</b> 表示声明它的渠道均已禁用。</p>
+      ${table(['模型', '次数', '最近一次', '声明 / 启用'], gaps, (g) => `<tr>
+        <td class="mono model-cell">${esc(g.model_name || '(空)')}</td>
+        <td class="num">${g.n}</td><td style="white-space:nowrap">${ts(g.last_at)}</td>
+        <td class="num">${g.declared} / ${g.enabled}</td></tr>`, { numCols: [1, 3] })}
     </div>` : ''}
 
-    <div class="card"><h2>渠道（近 1 小时）</h2>
-      ${table(['ID', '名称', '类型', '状态', '请求', '成功率', 'p50', 'p95', '冷却', '最近错误'], ch.channels, (x) => `<tr>
-        <td>${x.id}</td><td>${esc(x.name)}</td><td class="mono">${esc(x.type)}</td>
+    <div class="card">
+      <div class="card-head"><h2>渠道健康</h2><span class="muted" style="font-size:12px">近 1 小时 · 自动刷新</span></div>
+      ${table(['渠道', '类型', '状态', '请求', '成功率', 'p50', 'p95', '冷却', '最近错误'], ch.channels, (x) => `<tr${x.state === 'down' ? ' class="row-err"' : x.state === 'degraded' ? ' class="row-warn"' : x.state === 'disabled' ? ' class="row-muted"' : ''}>
+        <td><span class="channel-ref"><span class="channel-name">${esc(x.name)}</span><span class="id-chip">#${x.id}</span></span></td>
+        <td class="mono" style="font-size:12px">${esc(x.type)}</td>
         <td>${stateTag(x.state)}</td>
-        <td>${x.requests}${x.attempts_failed > x.failures ? ` <span class="muted">(+${x.attempts_failed - x.failures} 重试)</span>` : ''}</td>
-        <td>${pct(x.success_rate)}</td><td>${ms(x.p50_ms)}</td><td>${ms(x.p95_ms)}</td>
-        <td>${x.cooldown.cooling ? `<span class="tag warn">${x.cooldown.secondsLeft}s</span>` : '—'}</td>
-        <td class="mono" style="max-width:320px;overflow:hidden;text-overflow:ellipsis">${x.last_error ? esc((x.last_error.status || '') + ' ' + (x.last_error.text || '').slice(0, 120)) : '—'}</td>
-        </tr>`)}
-      <p class="muted" style="margin:10px 0 0">成功率的分母只算「最终结果」：中途重试掉的那几次单独记在括号里。样本少于 5 时不下结论。</p>
+        <td class="num">${x.requests}${x.attempts_failed > x.failures ? ` <span class="muted">(+${x.attempts_failed - x.failures} 重试)</span>` : ''}</td>
+        <td class="num">${pct(x.success_rate)}</td><td class="num">${ms(x.p50_ms)}</td><td class="num">${ms(x.p95_ms)}</td>
+        <td>${x.cooldown.cooling ? `<span class="tag warn">${x.cooldown.secondsLeft}s</span>` : '<span class="muted">—</span>'}</td>
+        <td class="mono err-cell${x.last_error ? ' is-err' : ''}" title="${esc(x.last_error ? (x.last_error.status || '') + ' ' + (x.last_error.text || '') : '')}">${x.last_error ? esc((x.last_error.status || '') + ' ' + (x.last_error.text || '').slice(0, 140)) : '—'}</td>
+        </tr>`, { numCols: [3, 4, 5, 6] })}
+      <p class="card-note">成功率的分母只统计最终结果，中途重试失败记在括号内；样本少于 5 时标为「样本不足」。</p>
     </div>
 
-    <div class="card"><h2>模型（近 24 小时）</h2>
-      ${table(['模型', '状态', '请求', '成功', '失败', '成功率'], md.models, (m) => `<tr>
-        <td class="mono">${esc(m.model)}</td><td>${stateTag(m.state)}</td>
-        <td>${m.requests}</td><td>${m.successes}</td><td>${m.failures}</td><td>${pct(m.success_rate)}</td></tr>`)}
+    <div class="card">
+      <div class="card-head"><h2>模型健康</h2><span class="muted" style="font-size:12px">近 24 小时</span></div>
+      ${table(['模型', '状态', '请求', '成功', '失败', '成功率'], md.models, (m) => `<tr${m.state === 'down' ? ' class="row-err"' : m.state === 'degraded' ? ' class="row-warn"' : ''}>
+        <td class="mono model-cell">${esc(m.model)}</td><td>${stateTag(m.state)}</td>
+        <td class="num">${m.requests}</td><td class="num">${m.successes}</td><td class="num">${m.failures}</td><td class="num">${pct(m.success_rate)}</td></tr>`, { numCols: [2, 3, 4, 5] })}
     </div>
 
-    <div class="card"><h2>最近失败事件</h2>
+    <div class="card">
+      <div class="card-head"><h2>最近失败事件</h2><span class="muted" style="font-size:12px">最近 50 条</span></div>
       ${table(['时间', '阶段', '状态码', '模型', '渠道', '最终', '耗时', '报文'], events, (e) => `<tr>
-        <td>${ts(e.created_at)}</td><td class="mono">${esc(e.stage)}</td><td>${e.status || '—'}</td>
-        <td class="mono">${esc(e.model_name || '—')}</td><td>${e.channel_id || '—'}</td>
-        <td>${e.final ? '是' : ''}</td><td>${ms(e.elapsed_ms)}</td>
-        <td class="mono" style="max-width:420px;overflow:hidden;text-overflow:ellipsis">${esc(e.error_text || e.error_code || '')}</td></tr>`)}
+        <td style="white-space:nowrap;font-size:12.5px">${ts(e.created_at)}</td>
+        <td class="mono" style="font-size:12px">${esc(e.stage)}</td>
+        <td class="num">${e.status || '—'}</td>
+        <td class="mono model-cell">${esc(e.model_name || '—')}</td>
+        <td>${e.channel_id ? `<span class="id-chip">#${e.channel_id}</span>` : '<span class="muted">—</span>'}</td>
+        <td>${e.final ? '<span class="tag err">最终</span>' : '<span class="muted">重试</span>'}</td>
+        <td class="num">${ms(e.elapsed_ms)}</td>
+        <td class="mono err-cell" title="${esc(e.error_text || e.error_code || '')}">${esc(e.error_text || e.error_code || '—')}</td></tr>`, { numCols: [2, 6], emptyText: '近期无失败事件。' })}
     </div>
   </div>`));
 }
 
 // ---------------------------------------------------------------- 日志
 
+const LOG_PHASE = { route: '选路中', upstream: '调用上游', stream: '流式转发' };
+const LOG_TRACE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const TRACE_OUTCOME = {
+  gateway_finished: ['网关已完成', 'ok'], failed: ['失败', 'err'], stream_failed: ['流式响应中断', 'err'],
+  client_cancelled: ['客户端取消', 'warn'],
+};
+const TRACE_REASON = {
+  no_channel: '没有可用渠道', acl_denied: '渠道权限拒绝', deny403: '渠道处于熔断期', pricing: '价格不可用',
+  build: '无法构造上游请求', network: '上游连接或读取失败', upstream: '上游返回错误', stream: '上游流异常', quota: '额度不足',
+};
+const logFormatInt = (n) => (n == null ? '—' : Number(n).toLocaleString('zh-CN'));
+const logLatency = (v) => v == null ? '—' : v >= 1000 ? (v / 1000).toFixed(2) + 's' : v + 'ms';
+
+function logChannelLabel(id, name) {
+  return id > 0
+    ? `<span class="channel-ref">${name && name !== String(id) ? `<span class="channel-name">${esc(name)}</span>` : ''}<span class="id-chip">#${esc(id)}</span></span>`
+    : '<span class="muted">—</span>';
+}
+
+function logTraceButton(id) {
+  return LOG_TRACE_ID.test(id ?? '')
+    ? `<button type="button" class="btn-sm ghost" data-log-trace="${esc(id)}" title="${esc(id)}" aria-label="追踪请求 ${esc(id)}">追踪</button>` : '';
+}
+
+function requestTraceMarkup(trace, id) {
+  const kind = trace.outcome?.kind;
+  const [result, tone] = Object.hasOwn(TRACE_OUTCOME, kind) ? TRACE_OUTCOME[kind]
+    : trace.active ? ['进行中', 'accent'] : ['结果未知', 'neutral'];
+  const s = trace.settlement;
+  const live = trace.inflight;
+  const attempts = Array.isArray(trace.attempts) ? trace.attempts : [];
+  const cost = Number.isFinite(s?.cost_usd) ? '$' + s.cost_usd.toFixed(6) : '—';
+  return `<div class="row row-between">
+    <span class="mono trace-id">${esc(id)}</span>
+    <button type="button" class="btn-sm" data-trace-copy>复制请求 ID</button>
+  </div>
+  <dl class="trace-summary">
+    <div><dt>请求结果</dt><dd><span class="tag ${tone}">${result}</span>
+      ${trace.outcome?.status != null ? `<span class="mono muted">HTTP ${esc(trace.outcome.status)}</span>` : ''}
+      ${trace.outcome?.error_code ? `<span class="subline mono">${esc(trace.outcome.error_code)}</span>` : ''}</dd></div>
+    <div><dt>结算</dt><dd>${s ? `<strong class="num" title="${esc(s.quota)} quota">${esc(cost)}</strong><span class="subline">输入 ${esc(logFormatInt(s.prompt_tokens))} / 输出 ${esc(logFormatInt(s.completion_tokens))} Token</span>` : '<span class="muted">暂无结算记录</span>'}</dd></div>
+    <div><dt>请求模型</dt><dd class="mono">${esc(trace.model_name || '—')}
+      ${trace.protocol ? `<span class="subline">${esc(trace.protocol)}</span>` : ''}</dd></div>
+    ${s?.channel ? `<div><dt>结算渠道</dt><dd>${logChannelLabel(s.channel.id, s.channel.name)}
+      ${s.upstream_model ? `<span class="subline mono">${esc(s.upstream_model)}</span>` : ''}</dd></div>` : ''}
+    ${live ? `<div><dt>进行中</dt><dd>${esc(Object.hasOwn(LOG_PHASE, live.phase) ? LOG_PHASE[live.phase] : '阶段未知')}
+      ${live.channel ? logChannelLabel(live.channel.id, live.channel.name) : ''}</dd></div>` : ''}
+  </dl>
+  <h3>渠道尝试与异常</h3>
+  ${table(['选路轮次', '记录', '渠道 / 上游模型', '状态码', '耗时', '原因'], attempts, (a) => `<tr>
+    <td class="num">${Number.isInteger(a.attempt) && a.attempt >= 0 ? a.attempt + 1 : '—'}</td>
+    <td>${a.kind === 'skip' ? '未调用' : a.kind === 'stream' ? '流中断' : '尝试失败'}</td>
+    <td>${logChannelLabel(a.channel?.id, a.channel?.name)}${a.upstream_model ? `<span class="subline mono">${esc(a.upstream_model)}</span>` : ''}</td>
+    <td class="num">${esc(a.status ?? '—')}</td>
+    <td class="num">${esc(logLatency(a.elapsed_ms))}${a.elapsed_scope === 'request' ? '<span class="subline">整次请求</span>' : ''}</td>
+    <td>${esc(Object.hasOwn(TRACE_REASON, a.reason) ? TRACE_REASON[a.reason] : '—')}${a.error_code ? `<span class="subline mono">${esc(a.error_code)}</span>` : ''}</td></tr>`,
+    { numCols: [0, 3, 4], emptyText: '没有已记录的失败尝试或流式异常。' })}
+  ${trace.attempts_truncated ? '<p class="card-note">仅显示最早 100 条渠道事件，最终结果仍按完整记录查询。</p>' : ''}
+  <p class="card-note">结算不代表响应完整。刚结束的请求可能还在写入；旧的失败事件会被清理。</p>`;
+}
+
+function wireRequestTrace(holder) {
+  const form = holder.querySelector('[data-trace-form]');
+  const input = holder.querySelector('#logTraceId');
+  const status = holder.querySelector('[data-trace-status]');
+  const output = holder.querySelector('[data-trace-result]');
+  let controller;
+  let resultId;
+  const lookup = async (value) => {
+    controller?.abort();
+    controller = undefined;
+    resultId = undefined;
+    output.hidden = true;
+    output.innerHTML = '';
+    const id = value.trim().toLowerCase();
+    if (!LOG_TRACE_ID.test(id)) {
+      input.setAttribute('aria-invalid', 'true');
+      status.textContent = '请粘贴完整的 X-OneAPI-Request-ID。';
+      return;
+    }
+    input.removeAttribute('aria-invalid');
+    input.value = id;
+    const current = controller = new AbortController();
+    status.textContent = '正在查询…';
+    try {
+      const data = await api('/request-traces/' + encodeURIComponent(id), { signal: current.signal });
+      if (controller !== current || !holder.isConnected) return;
+      if (!data || data.request_id !== id) throw new Error('Unexpected trace response');
+      output.innerHTML = requestTraceMarkup(data, id);
+      output.hidden = false;
+      resultId = id;
+      status.textContent = '已显示请求追踪。';
+    } catch (error) {
+      if (controller !== current || !holder.isConnected) return;
+      status.textContent = error?.status === 404
+        ? '暂未找到记录。刚结束的请求可能仍在写入，请稍后重试。'
+        : '查询失败。请检查连接后重试。';
+    }
+  };
+  form.addEventListener('submit', (event) => { event.preventDefault(); void lookup(input.value); });
+  input.addEventListener('input', () => input.removeAttribute('aria-invalid'));
+  holder.addEventListener('click', async (event) => {
+    const row = event.target.closest?.('[data-log-trace]');
+    if (row) {
+      input.focus({ preventScroll: true });
+      form.scrollIntoView({ block: 'nearest' });
+      await lookup(row.dataset.logTrace);
+    } else if (event.target.closest?.('[data-trace-copy]') && resultId) {
+      const id = resultId;
+      try {
+        await navigator.clipboard.writeText(id);
+        if (holder.isConnected && resultId === id) status.textContent = '已复制请求 ID。';
+      } catch {
+        if (holder.isConnected && resultId === id) status.textContent = '无法访问剪贴板，请选中结果里的请求 ID 手动复制。';
+      }
+    }
+  });
+  return () => {
+    controller?.abort();
+    controller = undefined;
+    resultId = undefined;
+  };
+}
+
 async function pageLogs(view) {
-  const rows = await api('/logs?limit=200');
-  const TYPE = { 1: '充值', 2: '消费', 3: '管理', 4: '系统' };
-  const channelLabel = (r) => r.channel_id > 0
-    ? `${r.channel_name ? esc(r.channel_name) + ' ' : ''}<span class="muted">#${esc(r.channel_id)}</span>` : '—';
+  const TYPE = { 1: ['充值', 'ok'], 2: ['消费', 'accent'], 3: ['管理', 'warn'], 4: ['系统', 'neutral'] };
 
   // 活跃请求面板：每 5s 自刷新；页面被切走（DOM 断开）后自动停止。
-  const live = $('<div class="card" style="margin-bottom:12px"><div class="row" style="margin-bottom:8px"><h2 style="margin:0;flex:1">进行中</h2><span class="muted" id="inflightHint">加载中…</span></div><div id="inflightBody" class="muted">—</div></div>');
-  const holder = $(`<div></div>`);
+  const holder = $('<div></div>');
+  holder.append($(`<div class="page-head">
+    <div class="page-head-main">
+      <h1>请求日志</h1>
+      <p class="page-sub">查看实时进行中请求与最近 200 条结算日志；「实际渠道」为网关渠道名称与 ID，「渠道模型」为上游实际模型名。</p>
+    </div>
+    <div class="page-actions">
+      <button type="button" id="logsRefresh">刷新日志</button>
+    </div>
+  </div>`));
+  holder.append($(`<section class="card card-tight" aria-labelledby="logTraceTitle">
+    <div class="card-head"><h2 id="logTraceTitle">请求追踪</h2></div>
+    <form class="trace-form" data-trace-form>
+      <label for="logTraceId">网关请求 ID<input id="logTraceId" class="mono" aria-describedby="logTraceStatus" autocomplete="off" spellcheck="false" placeholder="X-OneAPI-Request-ID"></label>
+      <button type="submit" class="primary">查询请求</button>
+    </form>
+    <p id="logTraceStatus" class="card-note" data-trace-status role="status">粘贴响应头里的编号，或点列表中的「追踪」。旧日志没有编号。</p>
+    <div class="trace-result" data-trace-result hidden></div>
+  </section>`));
+  const live = $(`<div class="card card-tight">
+    <div class="card-head" style="margin-bottom:6px">
+      <h2 style="font-size:13.5px">进行中</h2>
+      <span class="live-dot" id="inflightHint" role="status">加载中…</span>
+    </div>
+    <div id="inflightBody" class="muted" style="font-size:12.5px">正在查询…</div>
+  </div>`);
   holder.append(live);
   holder.append($(`<div class="card">
-    <div class="row" style="margin-bottom:12px"><h2 style="margin:0;flex:1">日志</h2><span class="muted">全站视角 · 最近 200 条</span></div>
-    ${table(['时间', '类型', '用户', '令牌', '渠道', '模型', '渠道模型', '输入', '输出', '耗时', '消耗', '详情'], rows, (l) => `<tr>
-      <td>${ts(l.created_at)}</td><td>${TYPE[l.type] || l.type}</td><td>${esc(l.username)}</td><td>${esc(l.token_name)}</td>
-      <td>${channelLabel(l)}</td>
-      <td class="mono">${esc(l.model_name)}</td>
-      <td class="mono">${l.upstream_model && l.upstream_model !== l.model_name ? esc(l.upstream_model) : '—'}</td>
-      <td>${l.prompt_tokens}</td><td>${l.completion_tokens}</td>
-      <td>${l.elapsed_ms ? l.elapsed_ms + 'ms' : '—'}</td><td>${usd(l.quota)}</td>
-      <td class="muted" style="max-width:280px">${esc(l.content)}</td></tr>`)}
+    <div class="card-head">
+      <h2>结算日志</h2>
+      <span class="muted" data-logs-count role="status">正在加载…</span>
+    </div>
+    <div data-logs-table></div>
   </div>`));
   view.replaceChildren(holder);
+  const stopTrace = wireRequestTrace(holder);
+  const logBody = holder.querySelector('[data-logs-table]');
+  const logCount = holder.querySelector('[data-logs-count]');
+  const logRefresh = holder.querySelector('#logsRefresh');
+  const renderLogs = (rows) => {
+    logCount.textContent = `全站视角 · 最近 ${rows.length} 条`;
+    logBody.innerHTML = table(['时间', '类型', '令牌 / 用户', '实际渠道', '请求模型', '渠道模型', '输入', '输出', '耗时', '消耗', '详情'], rows, (l) => {
+      const kind = TYPE[l.type] || [String(l.type), 'neutral'];
+      const hasMappedModel = l.upstream_model && l.upstream_model !== l.model_name;
+      const upstreamCell = hasMappedModel
+        ? `<span class="upstream-chip" title="上游实际渠道模型">${esc(l.upstream_model)}</span>`
+        : l.model_name ? '<span class="muted" style="font-size:12px">同请求</span>' : '<span class="muted">—</span>';
+      return `<tr>
+      <td style="white-space:nowrap;font-size:12.5px">${ts(l.created_at)}</td>
+      <td><span class="tag ${kind[1]}">${esc(kind[0])}</span></td>
+      <td><div>${esc(l.token_name || '—')}</div>${l.username ? `<span class="subline">${esc(l.username)}</span>` : ''}</td>
+      <td>${logChannelLabel(l.channel_id, l.channel_name)}</td>
+      <td class="mono model-cell">${esc(l.model_name || '—')}</td>
+      <td class="model-cell">${upstreamCell}</td>
+      <td class="num">${l.type === 2 ? logFormatInt(l.prompt_tokens) : '—'}</td>
+      <td class="num">${l.type === 2 ? logFormatInt(l.completion_tokens) : '—'}</td>
+      <td class="num">${logLatency(l.elapsed_ms || null)}</td>
+      <td class="num">${usd(l.quota)}</td>
+      <td class="err-cell" title="${esc(l.content || '')}">${esc(l.content || '—')}${l.type === 2 && l.request_id ? `<div class="subline">${logTraceButton(l.request_id)}</div>` : ''}</td></tr>`;
+    }, { numCols: [6, 7, 8, 9], emptyText: '暂无日志记录。' });
+  };
+  const loadLogs = async () => {
+    if (logRefresh.disabled) return;
+    logRefresh.disabled = true;
+    try {
+      const rows = await api('/logs?limit=200');
+      if (holder.isConnected) renderLogs(rows);
+    } catch {
+      if (holder.isConnected) logCount.textContent = '日志刷新失败，请重试。';
+    } finally { logRefresh.disabled = false; }
+  };
+  logRefresh.onclick = loadLogs;
 
-  const PHASE = { route: '选路中', upstream: '调上游', stream: '流式转发' };
   const renderInflight = (d) => {
-    const body = document.getElementById('inflightBody');
-    const hint = document.getElementById('inflightHint');
+    const body = live.querySelector('#inflightBody');
+    const hint = live.querySelector('#inflightHint');
     if (!body || !hint) return;
     const rr = d?.rows ?? [];
     hint.textContent = `${rr.length} 个进行中 · 每 5 秒刷新`;
+    hint.className = rr.length ? 'live-dot is-active' : 'live-dot';
     body.className = '';
-    body.innerHTML = rr.length ? table(['开始', '已耗时', '令牌', '模型', '协议', '阶段', '渠道'], rr, (r) => `<tr>
-      <td>${ts(r.started_at)}</td>
-      <td>${Math.max(0, Math.round((d.now - r.started_at) * 1000) / 1000).toFixed(0)}s</td>
-      <td>${esc(r.token_name)}</td><td class="mono">${esc(r.model_name)}</td>
-      <td>${esc(r.protocol)}</td><td>${PHASE[r.phase] || esc(r.phase)}${r.stream ? '（流）' : ''}</td>
-      <td>${channelLabel(r)}</td></tr>`) : '<span class="muted">当前没有进行中的请求。</span>';
+    body.innerHTML = rr.length ? table(['开始', '已耗时', '令牌', '请求模型', '协议', '阶段', '实际渠道', '详情'], rr, (r) => `<tr>
+      <td style="white-space:nowrap;font-size:12.5px">${ts(r.started_at)}</td>
+      <td class="num">${Math.max(0, Math.round((d.now - r.started_at) * 1000) / 1000).toFixed(0)}s</td>
+      <td>${esc(r.token_name)}</td><td class="mono model-cell">${esc(r.model_name)}</td>
+      <td><span class="mono" style="font-size:12px">${esc(r.protocol)}</span></td>
+      <td><span class="tag accent">${esc(LOG_PHASE[r.phase] || r.phase)}${r.stream ? '（流）' : ''}</span></td>
+      <td>${logChannelLabel(r.channel_id, r.channel_name)}</td><td>${logTraceButton(r.request_id)}</td></tr>`, { numCols: [1] }) : '<span class="muted" style="font-size:12.5px">当前没有进行中的请求。</span>';
   };
+  let polling = false;
   const tick = async () => {
-    if (!holder.isConnected) { clearInterval(timer); return; }
-    try { renderInflight(await api('/inflight')); } catch { /* 网络抖动忽略，下一轮再试 */ }
+    if (!holder.isConnected || document.hidden || polling) return;
+    polling = true;
+    try {
+      const data = await api('/inflight');
+      if (holder.isConnected) renderInflight(data);
+    } catch {
+      if (holder.isConnected) live.querySelector('#inflightHint').textContent = '更新失败，稍后重试';
+    } finally { polling = false; }
   };
-  tick();
   const timer = setInterval(tick, 5000);
+  stopRefresh = () => { clearInterval(timer); stopTrace(); };
+  void tick();
+  await loadLogs();
 }
 
 // ---------------------------------------------------------------- 终端
@@ -2340,27 +3304,36 @@ function terminalPrivacy(line) {
 }
 
 async function pageTerminal(view) {
-  view.replaceChildren($(`<div class="card">
-    <h2>终端</h2>
-    <div class="row" style="margin-bottom:8px">
-      <span class="muted">查看帮助</span>
-      <button type="button" data-term-help="help">全部命令</button>
-      <button type="button" data-term-help="help token">令牌</button>
-      <button type="button" data-term-help="help channel">渠道</button>
-      <button type="button" data-term-help="help probe">探针</button>
+  view.replaceChildren($(`<div>
+    <div class="page-head">
+      <div class="page-head-main">
+        <h1>运维终端</h1>
+        <p class="page-sub">在浏览器内直接执行网关管理 CLI；敏感参数自动隐藏且不写入命令历史。</p>
+      </div>
     </div>
-    <details style="margin-bottom:12px"><summary>常用命令与 curl 示例</summary>
-      <p><code>channel list --tag 生产</code> 按标签筛选；<code>channel list --untagged</code> 查看未打标签的渠道。</p>
-      <p><code>token test &lt;id&gt; &lt;模型&gt; [--live]</code> 默认只检查选路。加 <code>--live</code> 会请求上游，可能收费。</p>
-      <p><code>probe list &lt;渠道ID&gt;</code> 查看探针；<code>probe show &lt;渠道ID&gt; &lt;模型&gt;</code> 查看单个模型。</p>
-      <p><code>probe set &lt;渠道ID&gt; &lt;模型&gt; &lt;JSON&gt;</code> 保存配置。建议先查看原配置，JSON 用单引号包裹，例如 <code>'{"enabled":false}'</code> 是停用草稿。</p>
-      <p><code>probe run &lt;渠道ID&gt; &lt;模型&gt; --confirm</code> 立即复测已启用的探针，会请求上游，可能收费。</p>
-      <p class="mono" style="white-space:pre-wrap;word-break:break-all">curl -X POST ${esc(location.origin)}/api/cli -H "Authorization: Bearer &lt;管理令牌&gt;" -H "Content-Type: application/json" -d '{"command":"status"}'</p>
-    </details>
-    <p class="muted">↑ / ↓ 翻阅本页历史，<code>clear</code> 清屏并清除历史。含密钥或探针配置的写入命令不回显参数、不进历史。网页执行 <code>token key &lt;id&gt;</code> 只复制到剪贴板；curl 会返回明文。</p>
-    <div class="term">
-      <div class="term-out" id="termOut" role="log" aria-live="polite"><div class="term-hint">输入 help 查看可用命令。</div></div>
-      <div class="term-in"><span class="ps">oneapi&gt;&nbsp;</span><input id="termIn" aria-label="网关命令" autocomplete="off" autocapitalize="off" spellcheck="false"></div>
+    <div class="card">
+      <div class="row" style="margin-bottom:10px">
+        <span class="muted" style="font-size:12.5px">查看帮助</span>
+        <button type="button" class="btn-sm" data-term-help="help">全部命令</button>
+        <button type="button" class="btn-sm" data-term-help="help token">令牌</button>
+        <button type="button" class="btn-sm" data-term-help="help channel">渠道</button>
+        <button type="button" class="btn-sm" data-term-help="help probe">探针</button>
+      </div>
+      <details style="margin-bottom:12px"><summary style="cursor:pointer;font-weight:550">常用命令与 curl 示例</summary>
+        <div style="margin-top:8px;font-size:12.5px;color:var(--muted)">
+          <p style="margin:4px 0"><code>channel list --tag 生产</code> 按标签筛选；<code>channel list --untagged</code> 查看未打标签的渠道。</p>
+          <p style="margin:4px 0"><code>token test &lt;id&gt; &lt;模型&gt; [--live]</code> 默认只检查选路。加 <code>--live</code> 会请求上游，可能收费。</p>
+          <p style="margin:4px 0"><code>probe list &lt;渠道ID&gt;</code> 查看探针；<code>probe show &lt;渠道ID&gt; &lt;模型&gt;</code> 查看单个模型。</p>
+          <p style="margin:4px 0"><code>probe set &lt;渠道ID&gt; &lt;模型&gt; &lt;JSON&gt;</code> 保存配置。建议先查看原配置，JSON 用单引号包裹，例如 <code>'{"enabled":false}'</code> 是停用草稿。</p>
+          <p style="margin:4px 0"><code>probe run &lt;渠道ID&gt; &lt;模型&gt; --confirm</code> 立即复测已启用的探针，会请求上游，可能收费。</p>
+          <p class="mono" style="white-space:pre-wrap;word-break:break-all;margin:8px 0 0;padding:8px 10px;background:var(--panel-2);border:1px solid var(--border-subtle);border-radius:6px">curl -X POST ${esc(location.origin)}/api/cli -H "Authorization: Bearer &lt;管理令牌&gt;" -H "Content-Type: application/json" -d '{"command":"status"}'</p>
+        </div>
+      </details>
+      <p class="muted" style="font-size:12.5px;margin:0 0 10px">↑ / ↓ 翻阅本页历史，<code>clear</code> 清屏并清除历史。含密钥或探针配置的写入命令不回显参数、不进历史。网页执行 <code>token key &lt;id&gt;</code> 只复制到剪贴板；curl 会返回明文。</p>
+      <div class="term">
+        <div class="term-out" id="termOut" role="log" aria-live="polite"><div class="term-hint">输入 help 查看可用命令。</div></div>
+        <div class="term-in"><span class="ps">oneapi&gt;&nbsp;</span><input id="termIn" aria-label="网关命令" autocomplete="off" autocapitalize="off" spellcheck="false"></div>
+      </div>
     </div>
   </div>`));
 
@@ -2451,11 +3424,21 @@ async function pageAliases(view) {
   const universe = [...new Set([...(pricing.channel_models || []), ...Object.keys(pricing.built_in || {})])].sort();
   let groups = Array.isArray(opts.current?.AliasGroups) ? opts.current.AliasGroups.map((g) => (Array.isArray(g) ? g.map(String) : [])) : [];
 
-  view.replaceChildren($(`<div class="card">
-    <div class="row" style="margin-bottom:12px"><h2 style="margin:0;flex:1">模型别名</h2><button class="primary" id="addGroup">＋ 新增别名组</button></div>
-    <p class="muted" style="margin:0 0 10px">同一组的名字视为<b>同一个模型</b>（跨组重名自动合并为一组）：调用组内<b>任意</b>名字都会路由到「拥有组内名字」的渠道，并自动翻译成该渠道自己的叫法；令牌模型白名单拥有组内<b>任一</b>名字即拥有全组。成员在输入框里<b>搜索选择或直接输入自定义名</b>（允许不在模型表里）。无倍率语义，保存为整包替换，生效延迟 ≤60s。</p>
-    <div id="aliasGroups"></div>
-    <div style="margin-top:12px"><button class="primary" id="saveAliases">保存全部</button></div>
+  view.replaceChildren($(`<div>
+    <div class="page-head">
+      <div class="page-head-main">
+        <h1>模型别名</h1>
+        <p class="page-sub">同组模型名在选路和令牌白名单内互通（无倍率语义），保存后 ≤60s 生效。</p>
+      </div>
+      <div class="page-actions">
+        <button type="button" id="addGroup">＋ 新增别名组</button>
+        <button type="button" class="primary" id="saveAliases">保存全部</button>
+      </div>
+    </div>
+    <div class="card">
+      <p class="muted" style="margin:0 0 12px">同一组的名字视为<b>同一个模型</b>（跨组重名自动合并为一组）：调用组内任意名字都会路由到拥有组内名字的渠道并自动翻译成该渠道自己的叫法。成员在输入框里<b>搜索选择或直接输入自定义名</b>。</p>
+      <div id="aliasGroups"></div>
+    </div>
   </div>`));
 
   const render = () => {
@@ -2540,30 +3523,39 @@ async function pageSettings(view) {
   const cur = opts.current || {}, defs = opts.defaults || {};
 
   view.replaceChildren($(`<div>
-    <div class="card"><h2>系统设置</h2>
-      <label>站点名称</label><input id="SystemName" value="${esc(cur.SystemName)}">
-      <div class="grid">
-        <div><label>预扣额度下限（quota）</label><input id="PreConsumedQuota" type="number" value="${cur.PreConsumedQuota ?? 0}"><p class="muted" style="margin:4px 0 0">默认 ${esc(defs.PreConsumedQuota ?? '—')}</p></div>
-        <div><label>失败重试次数</label><input id="RetryTimes" type="number" min="0" max="10" value="${cur.RetryTimes ?? 0}"><p class="muted" style="margin:4px 0 0">默认 ${esc(defs.RetryTimes ?? '—')}</p></div>
-        <div><label>渠道冷却基数（秒）</label><input id="ChannelCooldownBaseSec" type="number" min="0" value="${cur.ChannelCooldownBaseSec ?? 0}"><p class="muted" style="margin:4px 0 0">默认 ${esc(defs.ChannelCooldownBaseSec ?? '—')}</p></div>
-        <div><label>渠道冷却上限（秒）</label><input id="ChannelCooldownMaxSec" type="number" min="0" value="${cur.ChannelCooldownMaxSec ?? 0}"><p class="muted" style="margin:4px 0 0">默认 ${esc(defs.ChannelCooldownMaxSec ?? '—')}</p></div>
-        <div><label>上游响应头超时（秒）</label><input id="UpstreamHeadersTimeoutSec" type="number" min="1" value="${cur.UpstreamHeadersTimeoutSec ?? 60}"><p class="muted" style="margin:4px 0 0">默认 ${esc(defs.UpstreamHeadersTimeoutSec ?? '—')}，超时换渠道</p></div>
-        <div><label>流式空闲超时（秒）</label><input id="UpstreamBodyIdleTimeoutSec" type="number" min="1" value="${cur.UpstreamBodyIdleTimeoutSec ?? 300}"><p class="muted" style="margin:4px 0 0">默认 ${esc(defs.UpstreamBodyIdleTimeoutSec ?? '—')}，连续无字节才判死；<b>长流没有总时长上限</b></p></div>
-        <div><label>非流式响应体超时（秒）</label><input id="UpstreamBodyTimeoutSec" type="number" min="0" value="${cur.UpstreamBodyTimeoutSec ?? 600}"><p class="muted" style="margin:4px 0 0">默认 ${esc(defs.UpstreamBodyTimeoutSec ?? '—')}，<b>0 = 不限制</b>（非流式没有空闲信号，此值仅防连接假死）</p></div>
+    <div class="page-head">
+      <div class="page-head-main">
+        <h1>系统设置</h1>
+        <p class="page-sub">配置网关全局参数、超时策略、健康事件开关与自检工具。</p>
       </div>
-      <label><input type="checkbox" id="HealthEventsEnabled" style="width:auto" ${cur.HealthEventsEnabled ? 'checked' : ''}> 记录健康事件（失败请求写入 relay_events，供健康页统计）</label>
-      <label>仅决策接口的模型（逗号分隔，如 ~typesafe/jev-latest, foo/decide-x）</label>
+      <div class="page-actions">
+        <button class="primary" id="saveOpts">保存系统设置</button>
+      </div>
+    </div>
+    <div class="card"><h2>运行参数</h2>
+      <label for="SystemName">站点名称</label><input id="SystemName" value="${esc(cur.SystemName)}">
+      <div class="grid">
+        <div><label for="PreConsumedQuota">预扣额度下限（quota）</label><input id="PreConsumedQuota" type="number" value="${cur.PreConsumedQuota ?? 0}"><p class="card-note" style="margin-top:4px">默认 ${esc(defs.PreConsumedQuota ?? '—')}</p></div>
+        <div><label for="RetryTimes">失败重试次数</label><input id="RetryTimes" type="number" min="0" max="10" value="${cur.RetryTimes ?? 0}"><p class="card-note" style="margin-top:4px">默认 ${esc(defs.RetryTimes ?? '—')}</p></div>
+        <div><label for="ChannelCooldownBaseSec">渠道冷却基数（秒）</label><input id="ChannelCooldownBaseSec" type="number" min="0" value="${cur.ChannelCooldownBaseSec ?? 0}"><p class="card-note" style="margin-top:4px">默认 ${esc(defs.ChannelCooldownBaseSec ?? '—')}</p></div>
+        <div><label for="ChannelCooldownMaxSec">渠道冷却上限（秒）</label><input id="ChannelCooldownMaxSec" type="number" min="0" value="${cur.ChannelCooldownMaxSec ?? 0}"><p class="card-note" style="margin-top:4px">默认 ${esc(defs.ChannelCooldownMaxSec ?? '—')}</p></div>
+        <div><label for="UpstreamHeadersTimeoutSec">上游响应头超时（秒）</label><input id="UpstreamHeadersTimeoutSec" type="number" min="1" value="${cur.UpstreamHeadersTimeoutSec ?? 60}"><p class="card-note" style="margin-top:4px">默认 ${esc(defs.UpstreamHeadersTimeoutSec ?? '—')}，超时换渠道</p></div>
+        <div><label for="UpstreamBodyIdleTimeoutSec">流式空闲超时（秒）</label><input id="UpstreamBodyIdleTimeoutSec" type="number" min="1" value="${cur.UpstreamBodyIdleTimeoutSec ?? 300}"><p class="card-note" style="margin-top:4px">默认 ${esc(defs.UpstreamBodyIdleTimeoutSec ?? '—')}，连续无字节才判死；<b>长流没有总时长上限</b></p></div>
+        <div><label for="UpstreamBodyTimeoutSec">非流式响应体超时（秒）</label><input id="UpstreamBodyTimeoutSec" type="number" min="0" value="${cur.UpstreamBodyTimeoutSec ?? 600}"><p class="card-note" style="margin-top:4px">默认 ${esc(defs.UpstreamBodyTimeoutSec ?? '—')}，<b>0 = 不限制</b></p></div>
+      </div>
+      <label class="check-inline" style="margin-top:14px"><input type="checkbox" id="HealthEventsEnabled"${cur.HealthEventsEnabled ? ' checked' : ''}> 记录健康事件（失败请求写入 relay_events，供健康页统计）</label>
+      <label for="DecisionOnlyModels">仅决策接口的模型（逗号分隔，如 ~typesafe/jev-latest, foo/decide-x）</label>
       <textarea id="DecisionOnlyModels">${esc((cur.DecisionOnlyModels ?? []).join(', '))}</textarea>
-      <p class="muted" style="margin:4px 0 0">列在这里的模型不会出现在 <code>/v1/models</code>，发去 <code>/v1/chat/completions</code> 会被明确拒绝，只能走 <code>POST /v1/decisions</code>。<b>Decision API / System One 类型的渠道无需在此声明——模型已自动视为决策模型。</b>这里只用于：内置规则（自动识别 <code>jev</code> 前缀）之外、挂在 OpenAI 形状渠道上的决策模型——不声明会被当普通 chat 模型暴露，chat 请求发上游多半 404，决策请求则被 400 拒绝。</p>
-      <div style="margin-top:12px"><button class="primary" id="saveOpts">保存系统设置</button></div>
+      <p class="card-note">列在这里的模型不会出现在 <code>/v1/models</code>，发去 <code>/v1/chat/completions</code> 会被拒绝，只能走 <code>POST /v1/decisions</code>。<b>Decision API / System One 类型的渠道无需在此声明</b>。</p>
     </div>
-    <div class="card"><h2>自检</h2>
-      <div class="row"><button id="runWd">运行自检</button><span class="muted">执行一次 watchdog 检查，结果显示在下方（原始 JSON）。</span></div>
-      <pre id="wdOut" class="mono" style="white-space:pre-wrap;margin:10px 0 0"></pre>
+    <div class="card">
+      <div class="card-head"><h2>自检</h2><button type="button" id="runWd">运行自检</button></div>
+      <p class="muted" style="margin:0">执行一次 watchdog 检查，结果显示在下方（原始 JSON）。</p>
+      <pre id="wdOut" class="mono" style="white-space:pre-wrap;overflow-wrap:anywhere;margin:10px 0 0;padding:10px 12px;background:var(--panel-2);border:1px solid var(--border-subtle);border-radius:6px"></pre>
     </div>
-    <div class="card"><h2>版本</h2>
-      <p class="muted" style="margin:0">前端构建 <code>${esc(SPA_BUILD)}</code> · 服务端构建 <code>${esc(state.status?.spa_build || '未知')}</code> · 协议版本 <code>${esc(state.status?.version || '—')}</code></p>
-      <p class="muted" style="margin:6px 0 0">两边不一致 = 本页是旧 JS（标签页挂久了没重载），正常会自动重载一次；没重载就 <b>Ctrl+Shift+R</b> 硬刷新。</p>
+    <div class="card"><h2>版本与构建</h2>
+      <p style="margin:0;font-size:13px">前端构建 <code class="inline-code">${esc(SPA_BUILD)}</code> · 服务端构建 <code class="inline-code">${esc(state.status?.spa_build || '未知')}</code> · 协议版本 <code class="inline-code">${esc(state.status?.version || '—')}</code></p>
+      <p class="card-note">两边不一致时会自动重载一次；若未重载请按 <b>Ctrl+Shift+R</b> 硬刷新。</p>
     </div>
   </div>`));
 

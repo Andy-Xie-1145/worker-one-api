@@ -369,7 +369,11 @@ async function handleRelay(
 ): Promise<Response> {
   const inflight: InflightLifetime = {};
   try {
-    return await runRelay(c, mode, path, protocol, via, simulation, inflight);
+    const response = await runRelay(c, mode, path, protocol, via, simulation, inflight);
+    // All responses here are constructed by the gateway. Preserve upstream IDs
+    // and SSE bodies: only add our own header, after registration was attempted.
+    if (inflight.requestId) response.headers.set('X-OneAPI-Request-ID', inflight.requestId);
+    return response;
   } finally {
     // Own every exit after registration, except an established SSE response:
     // its stream owns the row until completion, failure or cancellation.
@@ -571,7 +575,12 @@ async function runRelay(
   const events: RelayEvent[] = [];
   const flushEvents = (): Promise<void> | undefined => {
     if (simulation || !events.length || options.HealthEventsEnabled === false) return;
-    const written = recordRelayEvents(c.env, events.splice(0));
+    const written = recordRelayEvents(c.env, events.splice(0).map((event) => ({
+      ...event,
+      requestId,
+      traceProtocol: protocol,
+      traceKind: event.traceKind ?? (event.final ? 'terminal' : 'skip'),
+    })));
     c.executionCtx?.waitUntil?.(written);
     return written;
   };
@@ -842,7 +851,7 @@ async function runRelay(
 
     const attemptStarted = Date.now();
     const result = await attemptUpstream(c, {
-      channel, body, requestedModel, servedModel, mode, path, token, user, options, decisionsDialect, reservation, started, protocol, requestId,
+      channel, body, requestedModel, servedModel, mode, path, token, user, options, decisionsDialect, reservation, started, protocol, requestId, attempt,
       serviceTier: tier.tier,
     });
     if (result.kind === 'ok') {
@@ -870,6 +879,7 @@ async function runRelay(
       userId: user.id,
       attempt,
       final: false,
+      traceKind: 'attempt',
       elapsedMs: Date.now() - attemptStarted,
       errorText: result.errorText,
     });
@@ -1050,6 +1060,8 @@ interface AttemptArgs {
   protocol: Protocol;
   /** 活跃请求登记行的 request_id（inflight_requests），进入上游/流式阶段时更新它。 */
   requestId: string;
+  /** 选路轮次（不是上游 HTTP 请求次数）。 */
+  attempt: number;
   /** 这次尝试用的服务档位（中继里的名字）；空 = 不带档位。见 relay/service-tier.ts。 */
   serviceTier?: string;
 }
@@ -1141,7 +1153,8 @@ function prepareUpstream(args: Pick<AttemptArgs, 'channel' | 'body' | 'requested
 }
 
 async function attemptUpstream(c: any, args: AttemptArgs): Promise<AttemptResult> {
-  const { channel, body, requestedModel, servedModel, mode, path, token, user, options, reservation, started, protocol, requestId } = args;
+  const { channel, body, requestedModel, servedModel, mode, path, token, user, options, reservation, started, protocol, requestId, attempt } = args;
+  const trace = { requestId, protocol, attempt, outcome: 'gateway_finished' } as const;
 
   // 活跃面板：这一笔正在打哪个渠道。fire-and-forget，失败只留日志。
   c.executionCtx?.waitUntil?.(
@@ -1265,6 +1278,7 @@ async function attemptUpstream(c: any, args: AttemptArgs): Promise<AttemptResult
         token, user, channelId: channel.id, modelName: requestedModel, upstreamModel,
         usage: normalizeUsage(json.usage), preConsumed: reservation.amount, options, elapsedMs: Date.now() - started,
         settleRef: reservation.settleRef,
+        trace,
         fixedBilling: fixedBilling(reservation, count),
       }));
       const headers = new Headers({ 'X-OneAPI-Channel': String(channel.id) });
@@ -1290,6 +1304,7 @@ async function attemptUpstream(c: any, args: AttemptArgs): Promise<AttemptResult
         token, user, channelId: channel.id, modelName: requestedModel, upstreamModel: ctx.upstreamModel,
         usage: finalUsage, preConsumed: reservation.amount, options, elapsedMs: Date.now() - started,
         settleRef: reservation.settleRef,
+        trace,
         ...tierBilling(ctx, reservation.serviceTier, servedTier),
         ...billingFor(reservation, started, typeof body.n === 'number' ? body.n : 1),
       }),
@@ -1444,7 +1459,7 @@ async function primeStream(
  * `primed`：primeStream 预读阶段的产物，先按顺序回放，再接着读上游。
  */
 function streamResponse(c: any, upstream: Response, adaptor: ReturnType<typeof getAdaptor>, ctx: AdaptorContext, args: AttemptArgs, primed: Extract<Priming, { kind: 'stream' }>): Response {
-  const { channel, body, requestedModel, token, user, options, reservation, started, protocol, requestId } = args;
+  const { channel, body, requestedModel, token, user, options, reservation, started, protocol, requestId, attempt } = args;
 
   // 活跃面板：流已建立，正在逐事件转发上游 SSE。
   c.executionCtx?.waitUntil?.(updateInflight(c.env, requestId, { phase: 'stream' }));
@@ -1466,7 +1481,7 @@ function streamResponse(c: any, upstream: Response, adaptor: ReturnType<typeof g
   /** 上游报告的实际服务档位：Gemini 一上来就在响应头里给，其余方言在流里某个事件上给。 */
   let servedTier: string | undefined = headerServiceTier(upstream, ctx);
 
-  const settle = (completed: boolean) => {
+  const settle = (completed: boolean, outcome: 'gateway_finished' | 'stream_failed' | 'client_cancelled') => {
     if (settled) return;
     settled = true;
     // 活跃登记行随流的终结一并删除（正常结束 / 上游中断 / 客户端取消都走这里）。
@@ -1482,6 +1497,7 @@ function streamResponse(c: any, upstream: Response, adaptor: ReturnType<typeof g
         token, user, channelId: channel.id, modelName: requestedModel, upstreamModel: ctx.upstreamModel,
         usage: finalUsage, preConsumed: reservation.amount, options, elapsedMs: Date.now() - started,
         settleRef: reservation.settleRef,
+        trace: { requestId, protocol, attempt, outcome },
         ...tierBilling(ctx, reservation.serviceTier, servedTier),
         ...billingFor(reservation, started, typeof body.n === 'number' ? body.n : 1),
       }),
@@ -1629,6 +1645,10 @@ function streamResponse(c: any, upstream: Response, adaptor: ReturnType<typeof g
               channelId: channel.id,
               channelType: channel.type,
               userId: user.id,
+              attempt,
+              requestId,
+              traceProtocol: protocol,
+              traceKind: 'stream',
               final: true,
               elapsedMs: Date.now() - started,
               errorCode: String(err.code ?? 'inband_upstream_error').slice(0, 64),
@@ -1720,6 +1740,10 @@ function streamResponse(c: any, upstream: Response, adaptor: ReturnType<typeof g
                 channelId: channel.id,
                 channelType: channel.type,
                 userId: user.id,
+                attempt,
+                requestId,
+                traceProtocol: protocol,
+                traceKind: 'stream',
                 final: false,
                 elapsedMs: Date.now() - started,
                 errorCode: idle ? 'stream_idle_timeout' : 'stream_interrupted',
@@ -1746,13 +1770,13 @@ function streamResponse(c: any, upstream: Response, adaptor: ReturnType<typeof g
         // 手动迭代器不会自动收尾：显式 return 让 readSSE 的 finally 取消上游流。
         try { await (iter as any).return?.(); } catch { /* 已关闭 */ }
         if (!cancelled) controller.close();
-        settle(completed);
+        settle(completed, completed ? 'gateway_finished' : 'stream_failed');
       }
     },
     cancel() {
       cancelled = true;
       // Preserve token usage billing; a fixed request requires a complete result.
-      settle(terminalSeen && !inbandFailure);
+      settle(terminalSeen && !inbandFailure, 'client_cancelled');
     },
   });
 

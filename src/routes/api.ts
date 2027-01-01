@@ -22,6 +22,7 @@ import { loadModelBilling, ACTUAL_MODEL } from '../lib/model-billing';
 import { reconcile, applyCredit } from '../lib/ledger';
 import { getHeartbeat, runWatchdog } from '../lib/watchdog';
 import { listInflight } from '../lib/inflight';
+import { readRequestTrace, TRACE_UUID } from '../lib/request-trace';
 import { listCooling, deriveState, overallState, percentiles, engineOf } from '../lib/health';
 import { clearChannelDenied403 } from '../lib/deny403';
 import { ADAPTORS, OPENAI_COMPATIBLE_PRESETS } from '../relay';
@@ -31,6 +32,7 @@ import { runCli } from '../lib/cli';
 import { SPA_BUILD } from '../lib/version';
 import type { AdaptorContext } from '../relay/adaptor';
 import { deliveredImageCount } from '../relay/images';
+import { getExchangeRates } from '../lib/exchange-rates';
 
 function imageTestPreview(json: any): { b64_json: string } | { url: string } | null {
   if (json?.error || json?.status === 'failed' || deliveredImageCount(json, 1) !== 1) return null;
@@ -422,6 +424,11 @@ api.delete('/tokens/:id', requireAdmin, async (c) => {
 });
 
 // ---------------------------------------------------------------- pricing（管理令牌）
+
+api.get('/pricing/exchange-rates', requireAdmin, async (c) => {
+  c.header('Cache-Control', 'no-store');
+  return c.json(ok(await getExchangeRates(c.env)));
+});
 
 /** 内置价格表外显 + 全局覆盖现状。每个 Key 的生效视图在 `GET /v1/pricing`（sk- 鉴权）。 */
 api.get('/pricing', requireAdmin, async (c) => {
@@ -1122,6 +1129,23 @@ api.get('/logs', requireAdmin, async (c) => {
   return c.json(ok(rows.results ?? []));
 });
 
+// 查询追踪只读，不触发活跃请求列表的懒回收。
+api.get('/request-traces/:id', async (c, next) => {
+  c.header('Cache-Control', 'no-store');
+  await next();
+}, requireAdmin, async (c) => {
+  const id = c.req.param('id');
+  if (!TRACE_UUID.test(id)) return c.json(fail('Invalid request ID'), 400);
+  try {
+    const trace = await readRequestTrace(c.env, id.toLowerCase());
+    if (!trace) return c.json(fail('Request trace not found'), 404);
+    return c.json(ok(trace));
+  } catch (error) {
+    console.error('[request-traces] 查询失败：', error);
+    return c.json(fail('Request trace query unavailable'), 500);
+  }
+});
+
 // 活跃请求（migration 0021）：此刻仍在进行的调用 + 阶段。悬挂行（运行时强拆的调用）
 // 按 started_at 懒回收，见 lib/inflight.ts。
 api.get('/inflight', requireAdmin, async (c) => {
@@ -1129,6 +1153,32 @@ api.get('/inflight', requireAdmin, async (c) => {
 });
 
 api.get('/dashboard', requireAdmin, async (c) => {
+  const range = c.req.query('range');
+  if (range !== undefined) {
+    const window = range === '1h' ? [3600, 300]
+      : range === '24h' ? [86400, 3600]
+      : range === '7d' ? [7 * 86400, 21600]
+      : null;
+    if (!window) return c.json(fail('range 必须为 1h、24h 或 7d'), 400);
+
+    const [duration, step] = window;
+    const end = now();
+    const start = end - duration;
+    // 窗口右端点也计入最后一个桶，不额外生成一个桶。
+    const lastBucket = duration / step - 1;
+    const [rows, owner] = await Promise.all([
+      c.env.DB.prepare(
+        `SELECT CAST(MIN((created_at - ?) / ?, ?) AS INTEGER) AS bucket, ${ACTUAL_MODEL} AS model_name,
+                COUNT(*) AS count, SUM(quota) AS quota, SUM(prompt_tokens) AS prompt_tokens,
+                SUM(completion_tokens) AS completion_tokens
+         FROM logs WHERE type = 2 AND created_at BETWEEN ? AND ?
+         GROUP BY bucket, ${ACTUAL_MODEL} ORDER BY bucket, model_name`,
+      ).bind(start, step, lastBucket, start, end).all(),
+      ensureOwner(c.env),
+    ]);
+    return c.json(ok({ start, end, step, rows: rows.results ?? [], self: { quota: owner.quota, used_quota: owner.used_quota } }));
+  }
+
   const since = now() - 7 * 86400;
 
   const daily = await c.env.DB.prepare(

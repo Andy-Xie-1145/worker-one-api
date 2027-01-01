@@ -33,7 +33,8 @@ D1 存储、KV 缓存、内置 SPA 与命令行管理，一把 `ADMIN_KEY` 代�
   绝不伪装成 `503 no channel`。
 - **可观测、可排查**——各渠道成功率与延迟分位；失败事件保留上游错误原文；每个回给
   客户端的错误都是网关写的壳子，先说清是谁的锅（上游/渠道/状态码）再附上游原话；
-  路由缺口告警与恢复通知（企业微信）；进行中请求的实时面板。
+  路由缺口告警与恢复通知（企业微信）；进行中请求的实时面板。请求日志可用
+  `X-OneAPI-Request-ID` 查看渠道尝试、响应结果及结算记录，三者分开显示。
 
 ## 设计：比 one-api 少了什么
 
@@ -64,8 +65,8 @@ npm install
 wrangler d1 create oneapi
 wrangler kv namespace create CACHE
 
-# 2. 初始化数据库
-npm run db:init
+# 2. 在新建的空数据库上应用全量迁移一次（使用 Bash）
+npm run db:migrate
 
 # 3. 设置管理钥匙（vars.ADMIN_KEY，或 wrangler secret put ADMIN_KEY）
 #    ——管理面的唯一凭据，用长随机串
@@ -83,7 +84,9 @@ curl https://<你的站点>/v1/chat/completions \
   -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}],"stream":true}'
 ```
 
-老库升级：`npm run db:migrate`（依次执行 `migrations/*.sql`）。
+老库升级：部署前按顺序只执行尚未应用的迁移，不重放全量脚本。请求追踪要求先应用
+[`0024_request_tracing.sql`](./migrations/0024_request_tracing.sql) 一次，再部署新版 Worker。
+具体见[请求追踪接口与上线顺序](./docs/request-tracing-research.md#接入与上线顺序)。
 
 ## 渠道类型
 
@@ -149,7 +152,7 @@ curl "$GATEWAY/v1/images/edits" -H "Authorization: Bearer $GATEWAY_TOKEN" \
 
 生图按「渠道固定价 → 旧配置 `config.image_generation_prices` → 全局固定价」继承，键为映射后的上游模型名。没有适用固定价就不转发；显式 `0` 表示免费。全局的兜底价仍只用于 Token，生图不继承它。普通调用的 `GET /v1/pricing` 返回基础价，实际渠道覆盖请在后台查看。
 
-账本以美元结算（$1 = 500,000 quota）。人民币报价录入时默认用 **1 USD = 6.7 CNY** 换算，例如 ¥0.01/张填 `$0.00149253731343`/张，结算按额度精度为每张 746 quota。不自动追踪市场汇率，修改换算口径不会改写已保存的价格。
+账本以美元结算（$1 = 500,000 quota）。价格编辑器支持以 USD、CNY、EUR、HKD、JPY 输入数字，录入时换算为 USD；仅切换显示币种不会改变已保存或未修改的价格。Token 费率表达式和旧版生图价格 JSON 始终使用 USD。参考汇率经 Frankfurter 获取欧洲央行数据；不可用时使用缓存的上次有效汇率或静态估算值（页面会标明来源）。汇率仅供录价参考，不参与实时计费；后续汇率变化不会改写已保存价格或历史账单。
 
 Token 计费公式：
 

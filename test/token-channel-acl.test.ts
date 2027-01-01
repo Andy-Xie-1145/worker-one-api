@@ -393,6 +393,7 @@ const simulate = async (env: never, model = MODEL, mode = 'chat') => {
   const res = await admin(env, 'POST', '/api/tokens/1/test', { model, mode });
   assert.equal(res.status, 200);
   assert.equal(res.headers.get('Cache-Control'), 'no-store');
+  assert.equal(res.headers.get('X-OneAPI-Request-ID'), null);
   const payload = await res.json() as any;
   assert.equal(payload.success, true);
   assert.doesNotMatch(JSON.stringify(payload), /a{48}|k-a|k-b|https:\/\/|test-admin-key/);
@@ -413,6 +414,8 @@ test('令牌模拟：按标签 ACL、别名与映射选路，和真实请求一�
     assert.equal(r.upstream_model, 'native');
     assert.ok(r.estimated_quota > 0);
     assert.deepEqual(db.prepare('SELECT total_changes() n').get(), before);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM relay_events WHERE request_id IS NOT NULL').get()?.n, 0);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM logs WHERE request_id IS NOT NULL').get()?.n, 0);
     assert.equal(mock.urls.length, 0);
     const tested = await admin(env, 'POST', '/api/tokens/1/test', { model: 'alias', live: true });
     const probe = (await tested.json() as any).data;
@@ -486,6 +489,78 @@ test('令牌模拟：生图与决策按协议隔离，执行构造但不发送',
     assert.equal((await simulate(env)).status, 400);
     assert.equal(mock.urls.length, 0);
   } finally { mock.restore(); }
+});
+
+test('仪表盘 1h 趋势：按实际模型和时间桶汇总，仅包含窗口内已结算的日志', async () => {
+  const { db, env } = setup('');
+  const end = 1_800_000_123;
+  const start = 1_799_996_523;
+  const original = Date.now;
+  Date.now = () => end * 1000 + 768;
+  try {
+    db.exec('UPDATE users SET used_quota = 125');
+    const add = db.prepare(`INSERT INTO logs (created_at, type, model_name, upstream_model, quota, prompt_tokens, completion_tokens)
+      VALUES (?, ?, ?, ?, ?, ?, ?)`);
+    add.run(start - 1, 2, 'before', '', 100, 100, 100);
+    add.run(start, 2, 'alias-a', 'actual-a', 10, 2, 3);
+    add.run(start + 299, 2, 'alias-b', 'actual-a', 20, 5, 7);
+    add.run(start + 299, 2, 'fallback', '', 30, 11, 13);
+    add.run(start + 300, 2, 'alias-a', 'actual-a', 40, 17, 19);
+    add.run(start + 300, 1, 'alias-a', 'actual-a', 100, 100, 100);
+    add.run(end - 1, 2, 'fallback', '', 50, 23, 29);
+    add.run(end, 2, 'fallback', '', 60, 31, 37);
+    add.run(end + 1, 2, 'after', '', 100, 100, 100);
+
+    const res = await admin(env, 'GET', '/api/dashboard?range=1h');
+    assert.equal(res.status, 200);
+    const payload = await res.json() as any;
+    assert.equal(payload.success, true);
+    assert.deepEqual(payload.data, {
+      start, end, step: 300, self: { quota: 10000000, used_quota: 125 },
+      rows: [
+        { bucket: 0, model_name: 'actual-a', count: 2, quota: 30, prompt_tokens: 7, completion_tokens: 10 },
+        { bucket: 0, model_name: 'fallback', count: 1, quota: 30, prompt_tokens: 11, completion_tokens: 13 },
+        { bucket: 1, model_name: 'actual-a', count: 1, quota: 40, prompt_tokens: 17, completion_tokens: 19 },
+        { bucket: 11, model_name: 'fallback', count: 2, quota: 110, prompt_tokens: 54, completion_tokens: 66 },
+      ],
+    });
+  } finally { Date.now = original; }
+});
+
+test('仪表盘：趋势需要管理令牌，仅接受指定范围；省略范围仍返回旧版日统计', async () => {
+  const { db, env } = setup('');
+  const end = 1_800_000_123;
+  const original = Date.now;
+  Date.now = () => end * 1000;
+  try {
+    assert.equal((await call(env, '/api/dashboard?range=1h')).status, 401);
+    for (const range of ['', '30d', 'toString']) {
+      const res = await admin(env, 'GET', `/api/dashboard?range=${range}`);
+      assert.equal(res.status, 400);
+      assert.equal((await res.json() as any).success, false);
+    }
+
+    for (const [range, start, step] of [
+      ['24h', 1_799_913_723, 3600],
+      ['7d', 1_799_395_323, 21600],
+    ]) {
+      const res = await admin(env, 'GET', `/api/dashboard?range=${range}`);
+      assert.equal(res.status, 200);
+      assert.deepEqual(await res.json(), {
+        success: true, message: '', data: { start, end, step, rows: [], self: { quota: 10000000, used_quota: 0 } },
+      });
+    }
+
+    db.prepare(`INSERT INTO logs (created_at, type, model_name, quota, prompt_tokens, completion_tokens)
+      VALUES (?, 2, 'fallback', 500000, 7, 2)`).run(end);
+    const legacy = await admin(env, 'GET', '/api/dashboard');
+    assert.equal(legacy.status, 200);
+    assert.deepEqual(await legacy.json(), { success: true, message: '', data: {
+      daily: [{ day: '2027-01-15', model_name: 'fallback', count: 1, quota: 500000, prompt_tokens: 7, completion_tokens: 2 }],
+      totals: { requests: 1, quota: 500000, usd: 1 },
+      self: { quota: 10000000, used_quota: 0, usd: 20 },
+    } });
+  } finally { Date.now = original; }
 });
 
 /* ---------------------------------------------------------------- runner */

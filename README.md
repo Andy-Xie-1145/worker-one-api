@@ -46,7 +46,8 @@ API keys from every platform into one endpoint your clients never have to change
   client-facing error is a gateway-written shell that states whose fault it is
   (upstream/channel/status) with the upstream's words attached; route-gap alerts
   with recovery notices (WeCom webhook); a live in-flight panel for running
-  requests.
+  requests. The request log can look up a gateway `X-OneAPI-Request-ID` and
+  show the upstream attempts, response outcome, and settlement separately.
 
 ## Design: less than one-api
 
@@ -78,8 +79,8 @@ npm install
 wrangler d1 create oneapi
 wrangler kv namespace create CACHE
 
-# 2. Initialize the database
-npm run db:init
+# 2. Apply all migrations once to the new, empty database (in Bash)
+npm run db:migrate
 
 # 3. Set the admin key (vars.ADMIN_KEY or: wrangler secret put ADMIN_KEY)
 #    — the only credential for the admin surface; use a long random string
@@ -97,7 +98,10 @@ curl https://<your-site>/v1/chat/completions \
   -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}],"stream":true}'
 ```
 
-Upgrades: `npm run db:migrate` (runs `migrations/*.sql` in order).
+Upgrading an existing database: apply only the migrations it has not already
+run, in order, before deploying. For request tracing, apply
+[`0024_request_tracing.sql`](./migrations/0024_request_tracing.sql) once before
+deploying the new Worker. See the [request trace API and rollout notes](./docs/request-tracing-research.md#接入与上线顺序).
 
 ## Channel types
 
@@ -156,7 +160,7 @@ Set model defaults on the admin **Pricing** page, or override them by upstream m
 
 Images take a fixed channel override, legacy `config.image_generation_prices`, or a fixed global model price in that order. An explicit zero is free; without an applicable fixed tariff the model is not forwarded. The global fallback stays token-only. `/v1/pricing` reports base pricing for the standard relay, not the final channel override.
 
-The ledger settles in USD (500,000 quota per dollar). Use **1 USD = 6.7 CNY** by default when converting a yuan quote for entry. For example, ¥0.01 per image is `$0.00149253731343`, charged as 746 quota per image after rounding. The rate is not fetched automatically or applied retroactively.
+The ledger settles in USD (500,000 quota per dollar). The price editor accepts USD, CNY, EUR, HKD and JPY numeric prices and converts them to USD when entered; switching display currency does not change a saved or unedited price. Token rate expressions and legacy image-price JSON are always in USD. Reference rates come from ECB data via Frankfurter, with a cached last-good quote or approximate static rates if unavailable (the UI shows the source). They are estimates for price entry, not live billing rates: later exchange-rate changes do not alter stored prices or past charges.
 
 Token calculation:
 

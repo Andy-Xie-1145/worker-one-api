@@ -36,6 +36,9 @@ export interface RelayEvent {
   userId?: number;
   errorCode?: string;
   errorText?: string;
+  requestId?: string;
+  traceProtocol?: string;
+  traceKind?: 'attempt' | 'skip' | 'terminal' | 'stream';
 }
 
 /**
@@ -70,8 +73,8 @@ export async function recordRelayEvents(env: Env, events: RelayEvent[]): Promise
         `INSERT INTO relay_events
            (created_at, outcome, stage, model_name, upstream_model, group_name,
             channel_id, channel_type, status, attempt, final, elapsed_ms,
-            user_id, error_code, error_text)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            user_id, error_code, error_text, request_id, trace_protocol, trace_kind)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).bind(
         now,
         e.outcome ?? 'error',
@@ -88,6 +91,9 @@ export async function recordRelayEvents(env: Env, events: RelayEvent[]): Promise
         e.userId ?? 0,
         e.errorCode ?? '',
         sanitize(e.errorText ?? ''),
+        e.requestId ?? null,
+        e.traceProtocol ?? null,
+        e.traceKind ?? null,
       ),
     );
     await env.DB.batch(stmts);
